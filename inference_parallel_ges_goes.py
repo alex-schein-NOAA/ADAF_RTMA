@@ -107,6 +107,9 @@ def get_args():
 	parser.add_argument("--deny_goes_channels", nargs="+", default=None)
 	parser.add_argument("--deny_goes_hours", nargs="+", type=int, default=None)
 	parser.add_argument("--overwrite", action="store_true")
+	parser.add_argument("--mesonet_inputs", default=None,
+						help="Table from stats_mesonet_eval.py --build_inputs: adds the Oklahoma Mesonet stations (QC'd, present "
+							 "at all 3 window hours) to the model input; they replace a station on the same pixel.")
 	args = parser.parse_args()
 	if args.batch_size < 1 or args.num_workers < 0 or args.prefetch_factor < 1:
 		parser.error("batch_size/prefetch_factor must be positive; num_workers must be nonnegative.")
@@ -118,22 +121,30 @@ def get_args():
 
 
 class InferenceDataset(Dataset):
-	def __init__(self, file_paths, params, obs_stats, deny_goes_channels=None, deny_goes_hours=None):
+	def __init__(self, file_paths, params, obs_stats, deny_goes_channels=None, deny_goes_hours=None,
+				 mesonet_inputs=None, stats_path=None):
 		self.file_paths = file_paths
 		self.params = params
 		self.obs_stats = obs_stats
 		self.deny_goes_channels = deny_goes_channels
 		self.deny_goes_hours = deny_goes_hours
+		self.mesonet_inputs = mesonet_inputs  # MesonetInputs or None
+		self.stats_path = stats_path
 
 	def __len__(self):
 		return len(self.file_paths)
 
 	def __getitem__(self, index):
 		path = self.file_paths[index]
+		obs_stations = None
+		if self.mesonet_inputs is not None:
+			hour = datetime.strptime(os.path.basename(path)[:-3], "%Y-%m-%d_%H")
+			obs_stations = self.mesonet_inputs.stations_for(hour)
 		inputs, aux = build_model_input_from_netcdf(
 			path, self.params,
 			deny_goes_channels=self.deny_goes_channels,
 			deny_goes_hours=self.deny_goes_hours,
+			obs_stations=obs_stations, stats_path=self.stats_path,
 		)
 		expected_shape = (self.params.in_chans, self.params.img_size_y, self.params.img_size_x)
 		if inputs.shape != expected_shape:
@@ -143,6 +154,12 @@ class InferenceDataset(Dataset):
 		# zeros at stations (obs_presence_mask, from the input's obs_mask) are valid obs
 		obs[:, aux["obs_presence_mask"] == 0] = np.nan
 		extras = {"obs": torch.from_numpy(obs.astype(np.float32))}
+		if self.mesonet_inputs is not None:
+			# 0 = none, 1 = Mesonet station added, 2 = Mesonet station that replaced a station already on the pixel
+			mask = np.zeros((self.params.img_size_y, self.params.img_size_x), dtype=np.uint8)
+			for station in aux["obs_stations_report"]:
+				mask[station["y"], station["x"]] = 2 if station["replaced_real_station"] else 1
+			extras["mesonet_obs_mask"] = torch.from_numpy(mask)
 		if self.params.hold_out_obs:
 			presence = aux["obs_presence_mask"]
 			extras["obs_mask"] = torch.from_numpy(presence)
@@ -253,6 +270,14 @@ def write_output_file(input_file, output_file, analysis, innovation, error, targ
 						"flag_meanings": "absent present",
 					},
 				)
+		if "mesonet_obs_mask" in extras:
+			data_vars["mesonet_obs_mask"] = xr.DataArray(
+				extras["mesonet_obs_mask"][:height, :width].astype(np.uint8), dims=("y", "x"), attrs={
+					"long_name": "Oklahoma Mesonet stations added to the model input at the analysis hour",
+					"flag_values": np.array([0, 1, 2], dtype=np.uint8),
+					"flag_meanings": "none mesonet_added mesonet_replaced_existing_station",
+				},
+			)
 		ds_out = xr.Dataset(data_vars, coords=coords, attrs={
 			"source": "ADAF_RTMA GES/GOES EncDec inference",
 			"checkpoint": str(params.checkpoint_path),
@@ -274,8 +299,12 @@ def write_output_file(input_file, output_file, analysis, innovation, error, targ
 		)
 		if ds_out[name].dtype == np.float64:
 			encoding[name]["dtype"] = "float32"
-	ds_out.to_netcdf(output_file, engine="h5netcdf", mode="w", encoding=encoding)
+	# write to a temporary name and rename, so an interrupted job (e.g. a Slurm timeout) never leaves a truncated file that a
+	# resumed run would skip as "existing"
+	partial_file = output_file + ".partial"
+	ds_out.to_netcdf(partial_file, engine="h5netcdf", mode="w", encoding=encoding)
 	ds_out.close()
+	os.replace(partial_file, output_file)
 
 
 def main():
@@ -326,9 +355,15 @@ def main():
 	target_stats = load_stats(args.stats_path, params.field_tar_vars)
 	background_stats = load_stats(args.stats_path, params.inp_pred_vars)
 	obs_stats = load_stats(args.stats_path, params.inp_obs_vars)
+	mesonet_inputs = None
+	if args.mesonet_inputs:
+		from utils.inference_functions import MesonetInputs
+		mesonet_inputs = MesonetInputs(args.mesonet_inputs, n_hours=params.obs_time_window)
+		print(f"Mesonet inputs: {args.mesonet_inputs} ({len(mesonet_inputs.station)} stations)")
 	dataset = InferenceDataset(
 		file_paths, params, obs_stats,
 		deny_goes_channels=args.deny_goes_channels, deny_goes_hours=args.deny_goes_hours,
+		mesonet_inputs=mesonet_inputs, stats_path=args.stats_path,
 	)
 	loader_kwargs = {
 		"batch_size": args.batch_size,

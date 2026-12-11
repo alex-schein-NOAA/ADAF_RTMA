@@ -83,8 +83,123 @@ def reverse_norm(arr, vmin, vmax, channel_axis=0):
 # DATA PREPARATION & MODEL INFERENCE
 # ============================================================================
 
+def insert_fake_stations(obs, station_mask, inp_pred, p, stats_path, fake_stations, fake_station_hours=None):
+    """Writes fake station observations into obs (n_vars, n_hours, H, W; normalized, modified in place) and marks them in
+    station_mask (H, W bool, modified in place). Returns a report (list of dicts) in physical file units (t degC, q kg/kg,
+    winds m/s).
+
+    fake_stations = [{"y": int, "x": int, "offsets": {"t": +1.0, ...}}]: at that pixel EVERY observed variable is set to the
+    RTMA background (inp_pred, the first guess of the analysis hour, de-normalized) plus offsets.get(var, 0), then normalized with
+    the station-obs stats (sta_<var>) and clipped to [-1, 1] like the dataset builder; so a station without an offset for a
+    variable reports the background for it and the station is present in all variables, as a real one must be. The same value is
+    used at every hour of fake_station_hours (0 = analysis hour, 1, 2 = earlier; default all), since only the analysis-hour
+    background exists. An existing real station at the pixel is overwritten (flagged in the report).
+    """
+    n_hours = obs.shape[1]
+    hours = list(range(n_hours) if fake_station_hours is None else fake_station_hours)
+    if any(not isinstance(h, int) or h < 0 or h >= n_hours for h in hours):
+        raise ValueError(f"fake_station_hours must contain integers from 0 to {n_hours - 1}")
+    pred_names, obs_names = list(p.inp_pred_vars), list(p.inp_obs_vars)
+    short_names = [name.removeprefix("sta_") for name in obs_names]
+    seen = set()
+    report = []
+    for spec in fake_stations:
+        y, x, offsets = int(spec["y"]), int(spec["x"]), dict(spec.get("offsets", {}))
+        if (y, x) in seen:
+            raise ValueError(f"Fake station ({y}, {x}) is given twice.")
+        seen.add((y, x))
+        if not (0 <= y < obs.shape[2] and 0 <= x < obs.shape[3]):
+            raise ValueError(f"Fake station ({y}, {x}) is outside the {obs.shape[2]}x{obs.shape[3]} grid.")
+        unknown = set(offsets) - set(short_names)
+        if unknown:
+            raise ValueError(f"Unknown fake station variable(s) {sorted(unknown)}; expected some of {short_names}.")
+        entry = {"y": y, "x": x, "replaced_real_station": bool(station_mask[y, x]), "vars": {}}
+        for c, (obs_name, short) in enumerate(zip(obs_names, short_names)):
+            ges_name = f"rtma_ges_{short}"
+            ges_min, ges_max = load_stats(stats_path, [ges_name])
+            obs_min, obs_max = load_stats(stats_path, [obs_name])
+            background = float((inp_pred[pred_names.index(ges_name), y, x] + 1.0) * (ges_max[0] - ges_min[0]) / 2.0 + ges_min[0])
+            if not np.isfinite(background):
+                raise ValueError(f"RTMA background is not finite at fake station ({y}, {x}) for {short}.")
+            value = background + float(offsets.get(short, 0.0))
+            raw_norm = 2.0 * (value - obs_min[0]) / (obs_max[0] - obs_min[0]) - 1.0
+            norm = float(np.clip(raw_norm, -1.0, 1.0))
+            for hour in hours:
+                obs[c, -(hour + 1), y, x] = norm
+            entry["vars"][short] = {"background": background, "offset": float(offsets.get(short, 0.0)), "value": value,
+                                    "norm": norm, "clipped": norm != raw_norm}
+        station_mask[y, x] = True
+        entry["hours"] = hours
+        report.append(entry)
+    return report
+
+
+def insert_station_obs(obs, station_mask, stations, p, stats_path):
+    """Writes real station observations into obs (n_vars, n_hours, H, W; normalized, modified in place) and marks them in
+    station_mask (H, W bool, modified in place). A station already on the pixel is OVERWRITTEN at every hour of the window.
+
+    stations = [{"y", "x", "values": {var: array of n_hours physical values, oldest hour first}}] with var in t, q, u10, v10
+    (t degC, q kg/kg, winds m/s: the units of the dataset's sta_<var> before normalization). Values are normalized with the
+    sta_<var> stats and clipped to [-1, 1] like the dataset builder. Returns a list of {"y", "x", "replaced_real_station"}.
+    """
+    obs_names = list(p.inp_obs_vars)
+    short_names = [name.removeprefix("sta_") for name in obs_names]
+    vmin, vmax = load_stats(stats_path, obs_names)
+    n_hours = obs.shape[1]
+    report, seen = [], set()
+    for station in stations:
+        y, x = int(station["y"]), int(station["x"])
+        if (y, x) in seen:
+            raise ValueError(f"Two inserted stations share the pixel ({y}, {x}).")
+        seen.add((y, x))
+        for c, short in enumerate(short_names):
+            values = np.asarray(station["values"][short], dtype=np.float64)
+            if values.shape != (n_hours,) or not np.isfinite(values).all():
+                raise ValueError(f"Station ({y}, {x}): {short} needs {n_hours} finite values, got {values}.")
+            obs[c, :, y, x] = np.clip(2.0 * (values - vmin[c]) / (vmax[c] - vmin[c]) - 1.0, -1.0, 1.0)
+        report.append({"y": y, "x": x, "replaced_real_station": bool(station_mask[y, x])})
+        station_mask[y, x] = True
+    return report
+
+
+class MesonetInputs:
+    """Oklahoma Mesonet stations as model input, from the table made by stats_mesonet_eval.py --build_inputs.
+
+    stations_for(hour) gives the stations to add for an analysis hour: those whose report passes the QC (all four variables within
+    MESONET_QC_THRESHOLDS of the RTMA analysis of that hour, and inside the dataset builder's physical ranges; see
+    stats_functions.mesonet_input_usable) at the analysis hour and at the n_hours-1 hours before it, in the format of
+    insert_station_obs.
+    """
+
+    def __init__(self, path, n_hours=3):
+        from utils.stats_functions import mesonet_input_complete, mesonet_input_usable
+
+        ds = xr.load_dataset(path)
+        times = pd.to_datetime(ds["time"].values).to_pydatetime()
+        if not all((b - a) == dt.timedelta(hours=1) for a, b in zip(times[:-1], times[1:])):
+            raise ValueError(f"{path}: the table hours must be consecutive.")
+        self.path, self.n_hours = path, n_hours
+        self.variables = [str(v) for v in ds["var"].values]
+        self.index = {t: i for i, t in enumerate(times)}
+        self.y, self.x = ds["pixel_y"].values.astype(int), ds["pixel_x"].values.astype(int)
+        self.station = [str(s) for s in ds["station"].values]
+        self.obs = ds["obs"].values.astype(np.float64)
+        usable, _ = mesonet_input_usable(ds)
+        self.complete = mesonet_input_complete(usable, n_hours)
+
+    def stations_for(self, hour):
+        t = self.index.get(hour)
+        if t is None or t < self.n_hours - 1:
+            return []
+        window = slice(t - self.n_hours + 1, t + 1)  # oldest hour first, like the obs window of the model input
+        return [{"y": self.y[s], "x": self.x[s], "station": self.station[s],
+                 "values": {var: self.obs[window, s, v] for v, var in enumerate(self.variables)}}
+                for s in np.flatnonzero(self.complete[t])]
+
+
 def build_model_input_from_netcdf(nc_file, p, deny_goes_channels=None, deny_goes_hours=None,
-                                  deny_station=None, deny_station_hours=None, only_station=None):
+                                  deny_station=None, deny_station_hours=None, only_station=None,
+                                  fake_stations=None, fake_station_hours=None, stats_path=None, obs_stations=None):
     """Loads NetCDF inputs matching train/serve pipeline transformations.
     deny_goes_channels selects channels to zero (e.g. ["goes_channel_02","goes_channel_07"]); 
     deny_goes_hours selects hours to deny (0 = most recent, then 1, then 2 (oldest)). Should be provided as a list (e.g. [2]). If omitted, all hours are zeroed.
@@ -93,6 +208,11 @@ def build_model_input_from_netcdf(nc_file, p, deny_goes_channels=None, deny_goes
     only_station = (y, x) removes every OTHER station from the model input, at all hours (zero = no station in the
     input channels, which is how absent stations are represented); targets and obs_norm are untouched. It is applied
     before deny_station, so only_station + deny_station leaves no stations at the denied hours.
+    fake_stations / fake_station_hours / stats_path (required with fake_stations): insert fake stations, see
+    insert_fake_stations. They are added to the observations before holdout / only_station / deny_station are applied, so they
+    behave like real stations (aux["fake_station_report"] lists them).
+    obs_stations (list from MesonetInputs.stations_for; needs stats_path): real stations added to the input, overwriting a station
+    already on the pixel (see insert_station_obs); aux["obs_stations_report"] lists them.
     """
     
     ds = xr.open_dataset(nc_file, engine="netcdf4")
@@ -148,6 +268,19 @@ def build_model_input_from_netcdf(nc_file, p, deny_goes_channels=None, deny_goes
 
         # obs_mask (data prep): all variables present at every hour of the window; zeros there (e.g. calm wind) are valid obs
         station_mask = ds["obs_mask"].to_numpy().astype(bool)
+        fake_station_report = []
+        obs_stations_report = []
+        if obs_stations:
+            if stats_path is None:
+                raise ValueError("stats_path is required to insert stations.")
+            obs = obs.copy()
+            obs_stations_report = insert_station_obs(obs, station_mask, obs_stations, p, stats_path)
+        if fake_stations:
+            if stats_path is None:
+                raise ValueError("stats_path is required to insert fake stations.")
+            obs = obs.copy()
+            fake_station_report = insert_fake_stations(obs, station_mask, inp_pred, p, stats_path, fake_stations,
+                                                       fake_station_hours)
         obs_presence_mask = np.broadcast_to(station_mask, obs.shape[1:]).astype(np.uint8)
         obs_tar = obs[:, -1]
         obs_tar_mask = np.broadcast_to(station_mask, obs_tar.shape).astype(np.float32)
@@ -227,6 +360,8 @@ def build_model_input_from_netcdf(nc_file, p, deny_goes_channels=None, deny_goes
             "obs_presence_mask": obs_presence_mask,
             # station obs before random holdout; station locations are obs_presence_mask, not obs != 0
             "obs_norm": obs.astype(np.float32),
+            "fake_station_report": fake_station_report,
+            "obs_stations_report": obs_stations_report,
         }
         return inp, aux
     finally:
@@ -234,14 +369,18 @@ def build_model_input_from_netcdf(nc_file, p, deny_goes_channels=None, deny_goes
 
 
 def run_model_inference(model, nc_path, params, stats_path, device, deny_goes_channels=None, deny_goes_hours=None,
-                        deny_station=None, deny_station_hours=None, only_station=None):
+                        deny_station=None, deny_station_hours=None, only_station=None,
+                        fake_stations=None, fake_station_hours=None):
     """Runs model inference on a NetCDF file, detects fill values and sets outside/padding 
     regions to NaN, unnormalizes outputs correctly, and returns a packaged dictionary of results.
+    fake_stations / fake_station_hours insert fake stations (see insert_fake_stations); the report comes back as
+    results["fake_station_report"].
     """
     # 1. Load data
     inp_np, aux = build_model_input_from_netcdf(nc_path, params, deny_goes_channels=deny_goes_channels, deny_goes_hours=deny_goes_hours,
                                                 deny_station=deny_station, deny_station_hours=deny_station_hours,
-                                                only_station=only_station)
+                                                only_station=only_station, fake_stations=fake_stations,
+                                                fake_station_hours=fake_station_hours, stats_path=stats_path)
     inp_tensor = torch.from_numpy(inp_np).unsqueeze(0).to(device)
 
     # 2. Inference
@@ -322,6 +461,7 @@ def run_model_inference(model, nc_path, params, stats_path, device, deny_goes_ch
         "heldout_mask": aux["obs_mask"],
         "lat": aux["lat"],
         "lon": aux["lon"],
+        "fake_station_report": aux["fake_station_report"],
     }
 
     return results

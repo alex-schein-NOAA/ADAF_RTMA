@@ -22,9 +22,9 @@ With --other_stations_denied (default off) every other station is also removed f
 in both runs, so (a) is the requested station alone and (b) has no stations: the map then shows what this one
 station does by itself, not its marginal effect on top of the other stations. The stations drawn on the maps and
 slices are still all stations in the file, although the model does not see the others in this mode.
-Innovation maps (model minus RTMA analysis, same two-panel layout) for the two runs are saved to
-innovation_map_with_station_<var>.png and innovation_map_without_station_<var>.png; their titles give the obs, the
-model value, the RTMA analysis value and the innovation at the station, and the largest |innovation| within --radius_km.
+Error maps (signed model output minus RTMA analysis, same two-panel layout) for the two runs are saved to
+error_map_with_station_<var>.png and error_map_without_station_<var>.png (formerly innovation_map_*); their titles give the obs, the
+model value, the RTMA analysis value and the error at the station, and the largest |error| within --radius_km.
 Full-field maps of the model output with and without the station, the RTMA first guess and the RTMA analysis are saved
 to output_map_model_with_station_<var>.png, output_map_model_without_station_<var>.png, output_map_ges_<var>.png and
 output_map_anl_<var>.png (same layout; the four maps of a variable share one colour range, diverging and centred on
@@ -37,7 +37,9 @@ All denial plots keep the file names above and are saved under stats_results/cas
 	<model>/station_denial/station_x_<x>_y_<y>/<YYYY-MM-DD_HH>/other_stations_<denied|included>/
 (other_stations_denied when --other_stations_denied is given, otherwise other_stations_included); the folder is
 created as needed and printed at the start of the run. Rerunning the same case overwrites its files.
-The console output of a denial run (the command, the denial table, the innovation values and 3x3 blocks, the saved
+To write everything (also the station map and the fake-station cases) under another results folder, set the environment
+variable ADAF_STATS_RESULTS (relative to ADAF_RTMA or absolute), e.g. ADAF_STATS_RESULTS=stats_results_FINAL.
+The console output of a denial run (the command, the denial table, the error values and 3x3 blocks, the saved
 file list) is also written to stats_output.txt in that folder; station planning does not write one.
 Needs a GPU in practice:
 
@@ -77,6 +79,7 @@ from utils.stats_functions import (
 	haversine_km,
 	load_stations,
 	model_file_path,
+	model_label,
 	parse_hour,
 	plot_denial_map,
 	plot_denial_slices,
@@ -84,19 +87,21 @@ from utils.stats_functions import (
 )
 
 PROJECT_DIR = Path(__file__).parent
-PLOT_DIR = PROJECT_DIR / "stats_results"
+# all stats results; set the environment variable ADAF_STATS_RESULTS (a folder, relative to ADAF_RTMA or absolute) to route the
+# case-study and fake-station output (<ADAF_STATS_RESULTS>/case_studies/...) somewhere else, e.g. stats_results_FINAL
+PLOT_DIR = PROJECT_DIR / os.environ.get("ADAF_STATS_RESULTS", "stats_results")
 CASE_DIR = PLOT_DIR / "case_studies"
 STATION_MAP_PATH = CASE_DIR / "station_map.png"
 # copy of the console output of a denial run, saved with its plots
 STATS_OUTPUT_NAME = "stats_output.txt"
 # Denial plots go to CASE_DIR/<model>/station_denial/station_x_<x>_y_<y>/<YYYY-MM-DD_HH>/other_stations_<denied|included>/
 DENIAL_MAP_NAME = "denial_map_{var}.png"
-INNOVATION_MAP_NAME = "innovation_map_{which}_station_{var}.png"
+ERROR_MAP_NAME = "error_map_{which}_station_{var}.png"
 OUTPUT_MAP_NAME = "output_map_{which}_{var}.png"
 DENIAL_SLICE_NAME = "denial_{along}_slice_{var}.png"
 DEFAULT_INPUT_DIR = "/scratch5/BMC/ai-datadepot/projects/aschein/ADAF_new/data_ges_goes/test_data"
 DEFAULT_DENIAL_RADIUS_KM = 100.0
-# half-width in grid cells of the innovation block printed around the station (1 -> 3x3)
+# half-width in grid cells of the error block printed around the station (1 -> 3x3)
 NEIGHBOURHOOD_HALF_WIDTH = 1
 # run_model_inference returns q in g/kg; t is in degrees C (data prep converts K to C)
 CASE_UNITS = {**UNITS, "q": "g kg-1", "t": "\u00b0C"}
@@ -204,7 +209,7 @@ def station_planning(args, stations):
 	title = (f"Station (y, x) = ({selected['y']}, {selected['x']})  |  "
 			 f"lat {selected['lat']:.4f}, lon {selected['lon']:.4f}"
 			 + ("  (held out)" if selected.get("held_out") else ""))
-	subtitle = (f"{args.model}  |  {args.time:%Y-%m-%d_%H}\n"
+	subtitle = (f"{model_label(args.model)}  |  {args.time:%Y-%m-%d_%H}\n"
 				f"Search point ({search_lat:.4f}, {search_lon:.4f}), radius {args.radius_km:g} km: {len(nearby)} station(s)"
 				+ (f", {n_held} held out" if stations["held_out"] is not None else "")
 				+ f"  |  {label.lower()} {selected['distance_km']:.1f} km from search point")
@@ -328,7 +333,7 @@ def station_denial(args, path):
 		print(f"{var:>4} {obs:>10.4g} {with_station[y, x]:>10.4g} {without_station[y, x]:>10.4g} {diff[y, x]:>10.3g} "
 			  f"{abs_diff[peak]:>10.3g} {dist[peak]:>8.1f}")
 		title = f"Station denial impact on {var}: ({y}, {x})  |  lat {selected['lat']:.4f}, lon {selected['lon']:.4f}"
-		subtitle = (f"{args.model}  |  {args.time:%Y-%m-%d_%H}  |  denied {hour_text} (0 = analysis hour)  |  "
+		subtitle = (f"{model_label(args.model)}  |  {args.time:%Y-%m-%d_%H}  |  denied {hour_text} (0 = analysis hour)  |  "
 					f"random holdout off  |  {others_text}\n"
 					f"At station: obs {obs:.4g}, with {with_station[y, x]:.4g}, without {without_station[y, x]:.4g} "
 					f"{units}  |  max |diff| {abs_diff[peak]:.3g} ({dist[peak]:.1f} km from station)")
@@ -337,36 +342,36 @@ def station_denial(args, path):
 						f"With minus without station [{units}]")
 		saved.append(out_path)
 
-		# Innovation maps: each model run minus the RTMA analysis (both already in g/kg for q)
+		# Error maps: each model run minus the RTMA analysis (both already in g/kg for q)
 		rtma_anl = full["target_analysis_unnorm"][channel]
 		in_map = dist <= args.radius_km
-		# one colour limit for both innovation maps of this variable so they compare directly
-		innov_vmax = denial_map_vmax([with_station - rtma_anl, without_station - rtma_anl], lat, lon, selected,
+		# one colour limit for both error maps of this variable so they compare directly
+		error_vmax = denial_map_vmax([with_station - rtma_anl, without_station - rtma_anl], lat, lon, selected,
 									 args.radius_km)
 		for which, model_field in (("with", with_station), ("without", without_station)):
-			innovation = model_field - rtma_anl
-			abs_innov = np.where(in_map, np.abs(innovation), -np.inf)
-			innov_peak = np.unravel_index(np.argmax(abs_innov), innovation.shape)
-			print(f"{'':>4} innovation ({which} station) at station {innovation[y, x]:>9.3g}; "
-				  f"max |innovation| within {args.radius_km:g} km {abs_innov[innov_peak]:.3g} ({dist[innov_peak]:.1f} km away); "
+			error = model_field - rtma_anl
+			abs_error = np.where(in_map, np.abs(error), -np.inf)
+			error_peak = np.unravel_index(np.argmax(abs_error), error.shape)
+			print(f"{'':>4} error ({which} station) at station {error[y, x]:>9.3g}; "
+				  f"max |error| within {args.radius_km:g} km {abs_error[error_peak]:.3g} ({dist[error_peak]:.1f} km away); "
 				  f"RTMA analysis at station {rtma_anl[y, x]:.4g}")
-			print(f"{'':>4} innovation {units}, {NEIGHBOURHOOD_HALF_WIDTH * 2 + 1}x{NEIGHBOURHOOD_HALF_WIDTH * 2 + 1} "
+			print(f"{'':>4} error {units}, {NEIGHBOURHOOD_HALF_WIDTH * 2 + 1}x{NEIGHBOURHOOD_HALF_WIDTH * 2 + 1} "
 				  f"around the station ({var}, {which} station; north at top, station in brackets):")
-			print_neighbourhood(innovation, lat, lon, y, x)
+			print_neighbourhood(error, lat, lon, y, x)
 			state = "With station" if which == "with" else f"Station denied ({hour_text})"
-			innov_title = (f"Model innovation vs RTMA analysis, {var}: ({y}, {x})  |  "
+			error_title = (f"Model error vs RTMA analysis, {var}: ({y}, {x})  |  "
 						   f"lat {selected['lat']:.4f}, lon {selected['lon']:.4f}")
-			innov_subtitle = (f"{args.model}  |  {args.time:%Y-%m-%d_%H}  |  {state.lower()} (0 = analysis hour)  |  "
+			error_subtitle = (f"{model_label(args.model)}  |  {args.time:%Y-%m-%d_%H}  |  {state.lower()} (0 = analysis hour)  |  "
 							  f"random holdout off  |  {others_text}\n"
 							  f"At station: obs {obs:.4g}, model {model_field[y, x]:.4g}, RTMA analysis {rtma_anl[y, x]:.4g}, "
-							  f"innovation {innovation[y, x]:.3g} {units}  |  max |innovation| within {args.radius_km:g} km "
-							  f"{abs_innov[innov_peak]:.3g} ({dist[innov_peak]:.1f} km from station)")
-			innov_path = str(out_dir / INNOVATION_MAP_NAME.format(which=which, var=var))
-			plot_denial_map(innovation, lat, lon, stations, selected, args.radius_km, innov_path, innov_title,
-							innov_subtitle, f"Model ({which} station) minus RTMA analysis [{units}]",
+							  f"error {error[y, x]:.3g} {units}  |  max |error| within {args.radius_km:g} km "
+							  f"{abs_error[error_peak]:.3g} ({dist[error_peak]:.1f} km from station)")
+			error_path = str(out_dir / ERROR_MAP_NAME.format(which=which, var=var))
+			plot_denial_map(error, lat, lon, stations, selected, args.radius_km, error_path, error_title,
+							error_subtitle, f"Model ({which} station) minus RTMA analysis [{units}]",
 							station_label="Station" if which == "with" else "Denied station", title2=state,
-							vmax=innov_vmax)
-			saved.append(innov_path)
+							vmax=error_vmax)
+			saved.append(error_path)
 
 		# RTMA first guess; it comes back unscaled (q in kg/kg) while the analysis arrays are already in g/kg
 		ges_field = full["inp_pred_unnorm"][params.inp_pred_vars.index(f"rtma_ges_{var}")] * CASE_SCALE.get(var, 1.0)
@@ -397,7 +402,7 @@ def station_denial(args, path):
 							   f"lat {selected['lat']:.4f}, lon {selected['lon']:.4f}")
 				station_text = (f"  |  target station ({y}, {x}) {target_status[which]}  |  {others_text}"
 								if which in target_status else "")
-				field_subtitle = (f"{args.model}  |  {args.time:%Y-%m-%d_%H}  |  random holdout off"
+				field_subtitle = (f"{model_label(args.model)}  |  {args.time:%Y-%m-%d_%H}  |  random holdout off"
 								  + station_text + "\n"
 								  f"At station: obs {obs:.4g}, {values_text} {field_units}  |  "
 								  f"in view: min {low:.4g}, max {high:.4g}")
@@ -425,7 +430,7 @@ def main():
 	if args.station_planning:
 		station_planning(args, load_stations(path))
 		return
-	# keep a copy of the console output (innovations etc.) next to the plots
+	# keep a copy of the console output (errors etc.) next to the plots
 	out_dir = denial_output_dir(args)
 	out_dir.mkdir(parents=True, exist_ok=True)
 	log_path = out_dir / STATS_OUTPUT_NAME

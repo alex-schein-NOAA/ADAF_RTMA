@@ -9,7 +9,7 @@ Example (run from ADAF_RTMA with ADAF_environment active):
 Stats are restricted to the times present in every requested model; hours missing inside that
 window are listed in <output_dir>/missing_times_[start]_[end].txt.
 Per model, writes <output_dir>/[model]_[start]_[end].nc containing rmse_<var>(time),
-mae_<var>(y, x), bias_<var>(y, x), and the scalar n_samples (these stats files and the log stay in <output_dir>).
+mae_<var>(y, x), bias_<var>(y, x), mse_<var>(y, x) (pixelwise mean squared error), and the scalar n_samples (these stats files and the log stay in <output_dir>).
 If any model ends in _hold_out_obs, also writes <output_dir>/heldout_stats_[start]_[end].nc; it holds RMSE of every
 model at the stations held out in all _hold_out_obs models, against station obs and against the RTMA analysis, and
 RMSE vs distance from those stations (0-100 km, 2.5 km rings).
@@ -18,7 +18,20 @@ Existing stats files are reused unless --overwrite is given.
 The plots are sorted into subfolders of <output_dir> (created automatically):
 	bar_charts/                bar_chart_{rmse,bias}_[start]_[end].png (whole-period, whole-domain RMSE and bias vs
 	                           RTMA analysis per model), bar_chart_correlation_{ges,anl}_<var>.png and
-	                           bar_chart_correlation_heldout_obs_<var>.png (see below)
+	                           bar_chart_correlation_heldout_obs_<var>.png (see below), and, if a _hold_out_obs model is requested,
+	                           bar_chart_rmse_heldout_obs_<var>.png (box per model plus RTMA anl: distribution of the hourly
+	                           RMSE vs the held-out station obs; no bootstrap, no land/water split); with --land_water_split also
+	                           bar_chart_{rmse,bias}_{land,water}_[start]_[end].png (same charts over land only / over water
+	                           only, water = ocean + lakes; land/water from Natural Earth polygons, <land_mask_path>); with
+	                           the correlation plots also bar_chart_correlation_{ges,anl}_{land,water}_<var>.png (the
+	                           correlation over the land / water pixels only, same bootstrap; they need the land/water
+	                           sums in the correlation cache files, so caches made without --land_water_split are
+	                           recomputed once: one more pass over every file of every model); bar_chart_rmse_bootstrap_<var>.png
+	                           (and, with --land_water_split, bar_chart_rmse_bootstrap_{land,water}_<var>.png): box-and-whisker
+	                           plots of the whole-period RMSE vs the RTMA analysis, a box per model (same colours as the RMSE bar
+	                           charts), from the same block bootstrap as the correlation boxes (skip with --no_rmse_boxplots;
+	                           the land/water ones need the per-hour land/water mean squared errors in the stats files, so stats
+	                           files made without --land_water_split are recomputed once)
 	rmse_timeseries_plots/     rmse_timeseries_<var>_[start]_[end].png and heldout_rmse_timeseries_<var>_[start]_[end].png
 	heldout_radial_plots/      heldout_radial_{obs,anl}_<var>_[start]_[end].png
 
@@ -49,15 +62,21 @@ from utils.stats_functions import (
 	get_or_compute_heldout_correlation_stats,
 	get_or_compute_heldout_stats,
 	get_or_compute_model_stats,
+	grid_latlon,
 	heldout_correlation_bootstrap,
+	load_land_mask,
 	parse_hour,
 	plot_bar_charts,
 	plot_correlation_bar_charts,
 	plot_heldout_correlation_bar_charts,
 	plot_heldout_radial,
+	plot_heldout_rmse_boxplots,
 	plot_heldout_rmse_timeseries,
+	plot_land_water_bar_charts,
+	plot_rmse_boxplots,
 	plot_rmse_timeseries,
 	restrict_to_common_times,
+	rmse_bootstrap,
 	write_missing_times_log,
 )
 
@@ -72,12 +91,21 @@ def get_args():
 	parser.add_argument("--end_time", type=parse_hour, default=None, help="Inclusive, YYYY-MM-DD_HH.")
 	parser.add_argument("--num_workers", type=int, default=1)
 	parser.add_argument("--overwrite", action="store_true", help="Recompute even if a stats file exists.")
+	parser.add_argument("--land_water_split", action="store_true",
+						help="Also make the bias and RMSE bar charts over land only and over water (ocean + lake) only "
+							 "(4 extra plots). Needs the pixelwise mse maps in the stats files: stats files made before this "
+							 "option existed are recomputed once.")
+	parser.add_argument("--land_mask_path", default=str(Path(__file__).parent / "stats_results" / "land_water_mask.nc"),
+						help="Land mask netCDF (variable land; made by build_land_water_mask.py, built here if missing).")
+	parser.add_argument("--no_rmse_boxplots", action="store_true",
+						help="Skip the bootstrapped RMSE box plots (cheap: they only use the per-hour stats; with "
+							 "--land_water_split they also come over land and over water).")
 	parser.add_argument("--no_correlation_plots", action="store_true",
 						help="Skip the all-pixel correlation bar charts (they need one extra pass over every hourly file of every model).")
 	parser.add_argument("--no_heldout_correlation_plots", action="store_true",
 						help="Skip the correlation-with-held-out-station-obs bar charts (one extra pass over the files; "
 							 "only made if a _hold_out_obs model is requested).")
-	parser.add_argument("--corr_n_boot", type=int, default=10000, help="Block-bootstrap resamples for the correlation boxes.")
+	parser.add_argument("--corr_n_boot", type=int, default=10000, help="Block-bootstrap resamples for the correlation and RMSE boxes.")
 	parser.add_argument("--corr_block_days", type=int, default=1,
 						help="Length of the resampled blocks in days (longer blocks allow for day-to-day dependence).")
 	parser.add_argument("--corr_seed", type=int, default=0, help="Random seed of the bootstrap.")
@@ -89,30 +117,52 @@ def main():
 	model_dirs = [os.path.join(args.data_root, model) for model in args.models]
 	times, model_times = restrict_to_common_times(model_dirs, args.start_time, args.end_time)
 	write_missing_times_log(times, model_times, args.output_dir)
+	land_mask = None
+	if args.land_water_split:
+		lat, lon = grid_latlon(model_dirs[0], times)
+		land_mask = load_land_mask(args.land_mask_path, lat, lon)
+		print(f"Land/water mask {args.land_mask_path}: land {100 * land_mask.mean():.1f} %, water {100 * (~land_mask).mean():.1f} %")
 	model_stats = {}
 	for model_dir in model_dirs:
 		name, ds = get_or_compute_model_stats(
 			model_dir, times, args.output_dir, overwrite=args.overwrite,
-			variables=tuple(args.variables), num_workers=args.num_workers,
+			variables=tuple(args.variables), num_workers=args.num_workers, need_mse=args.land_water_split, land_mask=land_mask,
 		)
 		model_stats[name] = ds
 	for path in plot_rmse_timeseries(model_stats, args.variables, args.output_dir):
 		print(f"Saved {path}")
 	for path in plot_bar_charts(model_stats, args.variables, args.output_dir):
 		print(f"Saved {path}")
+	if args.land_water_split:
+		for path in plot_land_water_bar_charts(model_stats, args.variables, args.output_dir, land_mask):
+			print(f"Saved {path}")
+	if not args.no_rmse_boxplots:
+		boot_kwargs = dict(n_boot=args.corr_n_boot, block_days=args.corr_block_days, seed=args.corr_seed)
+		for path in plot_rmse_boxplots(rmse_bootstrap(model_stats, args.variables, **boot_kwargs), args.output_dir):
+			print(f"Saved {path}")
+		if args.land_water_split:
+			for region in ("land", "water"):
+				boot_region = rmse_bootstrap(model_stats, args.variables, land_mask=land_mask, region=region, **boot_kwargs)
+				for path in plot_rmse_boxplots(boot_region, args.output_dir):
+					print(f"Saved {path}")
 
 	if not args.no_correlation_plots:
 		corr_stats = {}
 		for model_dir in model_dirs:
 			name, ds = get_or_compute_correlation_stats(
 				model_dir, times, args.output_dir, overwrite=args.overwrite,
-				variables=tuple(args.variables), num_workers=args.num_workers,
+				variables=tuple(args.variables), num_workers=args.num_workers, land_mask=land_mask,
 			)
 			corr_stats[name] = ds
 		boot = correlation_bootstrap(corr_stats, n_boot=args.corr_n_boot, block_days=args.corr_block_days, seed=args.corr_seed)
 		for path in plot_correlation_bar_charts(boot, args.variables, args.output_dir):
 			print(f"Saved {path}")
-
+		if args.land_water_split:
+			for region in ("land", "water"):
+				boot_region = correlation_bootstrap(corr_stats, n_boot=args.corr_n_boot, block_days=args.corr_block_days,
+													seed=args.corr_seed, region=region)
+				for path in plot_correlation_bar_charts(boot_region, args.variables, args.output_dir):
+					print(f"Saved {path}")
 	if not any(os.path.normpath(d).endswith(HOLDOUT_SUFFIX) for d in model_dirs):
 		print(f"No {HOLDOUT_SUFFIX} model requested; skipping held-out station stats.")
 		return
@@ -121,6 +171,8 @@ def main():
 		variables=tuple(args.variables), num_workers=args.num_workers,
 	)
 	for path in plot_heldout_rmse_timeseries(heldout, args.variables, args.output_dir, show_anl_panel=True):
+		print(f"Saved {path}")
+	for path in plot_heldout_rmse_boxplots(heldout, args.variables, args.output_dir):
 		print(f"Saved {path}")
 	for path in plot_heldout_radial(heldout, args.variables, args.output_dir):
 		print(f"Saved {path}")

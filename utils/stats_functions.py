@@ -22,6 +22,23 @@ UNITS = {"t": "K", "q": "kg kg-1", "u10": "m s-1", "v10": "m s-1"}
 PLOT_UNITS = {"q": (1000.0, "g kg-1"), "t": (1.0, "\u00b0C")}
 TIME_FORMAT = "%Y-%m-%d_%H"
 HOLDOUT_SUFFIX = "_hold_out_obs"
+# Display names of known models in plot labels, titles and legends only (never in file names or paths); any other name is shown as is.
+MODEL_ALIASES = {
+	"lowres_24482305_resume_25521854": "Old loss",
+	"lowres_24482305_resume_25521854_hold_out_obs": "Old loss (held out obs)",
+	"lowres_24482305_resume_25521854_with_mesonet": "Old loss (with Mesonet obs)",
+	"lowres_EXP_24482307_resume_25291934": "New loss",
+	"lowres_EXP_24482307_resume_25291934_hold_out_obs": "New loss (held out obs)",
+	"lowres_EXP_24482307_resume_25291934_with_mesonet": "New loss (with Mesonet obs)",
+	"lowres_EXP_nogoes_24482308_resume_25391668": "New loss (no GOES)",
+	"lowres_EXP_nogoes_24482308_resume_25391668_hold_out_obs": "New loss (no GOES) (held out obs)",
+	"lowres_EXP_nogoes_24482308_resume_25391668_with_mesonet": "New loss (no GOES) (with Mesonet obs)",
+}
+
+
+def model_label(name):
+	"""Plot label of a model (or other series) name: its alias in MODEL_ALIASES, else the name unchanged."""
+	return MODEL_ALIASES.get(str(name), str(name))
 GRID_SPACING_KM = 2.5
 MAX_RADIUS_KM = 100.0
 EARTH_RADIUS_KM = 6371.0
@@ -113,10 +130,17 @@ def write_missing_times_log(common_times, model_times, output_dir):
 	return path
 
 
-def _accumulate_chunk(paths, variables):
-	"""Per-file domain RMSE plus pixelwise |error| and signed error sums for a chunk of files."""
+def _accumulate_chunk(paths, variables, land_mask=None):
+	"""Per-file domain RMSE plus pixelwise |error|, signed error and squared error sums for a chunk of files.
+
+	With land_mask (bool grid, True = land) also the per-file mean squared error over the land and over the water pixels,
+	(n_files, n_variables, 2 regions [land, water]); else that last item is None."""
 	rmse = np.full((len(paths), len(variables)), np.nan, dtype=np.float64)
-	abs_sum = err_sum = None
+	abs_sum = err_sum = sq_sum = None
+	region_mse = None
+	if land_mask is not None:
+		land_mask = np.asarray(land_mask, dtype=bool)
+		region_mse = np.full((len(paths), len(variables), 2), np.nan, dtype=np.float64)
 	for file_idx, path in enumerate(paths):
 		with h5py.File(path, "r") as h5:
 			for var_idx, var in enumerate(variables):
@@ -127,6 +151,7 @@ def _accumulate_chunk(paths, variables):
 				if abs_sum is None:
 					abs_sum = np.zeros((len(variables), *err.shape), dtype=np.float32)
 					err_sum = np.zeros_like(abs_sum)
+					sq_sum = np.zeros(abs_sum.shape, dtype=np.float64)
 				elif err.shape != abs_sum.shape[1:]:
 					raise ValueError(f"{path}: {name} shape {err.shape} != {abs_sum.shape[1:]}.")
 				if not np.isfinite(err).all():
@@ -134,10 +159,16 @@ def _accumulate_chunk(paths, variables):
 						f"{path}: {name} has {err.size - np.isfinite(err).sum()} non-finite values; "
 						"model output is expected to be complete."
 					)
-				rmse[file_idx, var_idx] = np.sqrt(np.square(err).mean())
+				square = np.square(err, dtype=np.float64)
+				rmse[file_idx, var_idx] = np.sqrt(square.mean())
+				if region_mse is not None:
+					if land_mask.shape != square.shape:
+						raise ValueError(f"{path}: the land mask {land_mask.shape} does not match the grid {square.shape}.")
+					region_mse[file_idx, var_idx] = (square[land_mask].mean(), square[~land_mask].mean())
 				abs_sum[var_idx] += np.abs(err)
 				err_sum[var_idx] += err
-	return rmse, abs_sum, err_sum
+				sq_sum[var_idx] += square
+	return rmse, abs_sum, err_sum, sq_sum, region_mse
 
 
 def _read_latlon(path):
@@ -147,39 +178,53 @@ def _read_latlon(path):
 	return None, None
 
 
-def compute_model_stats(model_dir, times, variables=VARIABLES, num_workers=1, files_per_task=None):
-	"""Compute domain-average RMSE time series and pixelwise MAE and bias for one model over the given times."""
+def grid_latlon(model_dir, times):
+	"""(lat, lon) of the grid, read from the first inference file of a model."""
+	lat, lon = _read_latlon(model_file_path(model_dir, times[0]))
+	if lat is None:
+		raise KeyError(f"{model_file_path(model_dir, times[0])} has no lat/lon.")
+	return lat, lon
+
+
+def compute_model_stats(model_dir, times, variables=VARIABLES, num_workers=1, files_per_task=None, land_mask=None):
+	"""Compute domain-average RMSE time series and pixelwise MAE, bias and mean squared error for one model over the given times.
+
+	With land_mask (bool grid, True = land) also the per-hour mean squared error over land and over water pixels
+	(mse_region_<var>(time, region)), the input of the RMSE bootstrap by region."""
 	paths = [model_file_path(model_dir, t) for t in times]
 	if files_per_task is None:
 		# each task returns full-domain accumulators, so keep the task count small
 		files_per_task = max(1, -(-len(paths) // (4 * max(num_workers, 1))))
 	chunks = [paths[i:i + files_per_task] for i in range(0, len(paths), files_per_task)]
 
-	rmse_parts, abs_sum, err_sum = [], None, None
+	rmse_parts, region_parts, abs_sum, err_sum, sq_sum = [], [], None, None, None
 	def reduce(result):
-		nonlocal abs_sum, err_sum
-		rmse_chunk, abs_chunk, err_chunk = result
+		nonlocal abs_sum, err_sum, sq_sum
+		rmse_chunk, abs_chunk, err_chunk, sq_chunk, region_chunk = result
 		rmse_parts.append(rmse_chunk)
+		region_parts.append(region_chunk)
 		if abs_sum is None:
-			abs_sum, err_sum = abs_chunk, err_chunk
+			abs_sum, err_sum, sq_sum = abs_chunk, err_chunk, sq_chunk
 		else:
 			abs_sum += abs_chunk
 			err_sum += err_chunk
+			sq_sum += sq_chunk
 
 	if num_workers > 1:
 		with ProcessPoolExecutor(num_workers, mp_context=mp.get_context("spawn")) as pool:
 			# map preserves chunk order, keeping RMSE rows aligned with times
-			for done, result in enumerate(pool.map(_accumulate_chunk, chunks, [variables] * len(chunks)), 1):
+			for done, result in enumerate(pool.map(_accumulate_chunk, chunks, [variables] * len(chunks), [land_mask] * len(chunks)), 1):
 				reduce(result)
 				print(f"  {os.path.basename(model_dir)}: {min(done * files_per_task, len(paths))}/{len(paths)} files", flush=True)
 	else:
 		for done, chunk in enumerate(chunks, 1):
-			reduce(_accumulate_chunk(chunk, variables))
+			reduce(_accumulate_chunk(chunk, variables, land_mask))
 			print(f"  {os.path.basename(model_dir)}: {min(done * files_per_task, len(paths))}/{len(paths)} files", flush=True)
 
 	rmse = np.concatenate(rmse_parts, axis=0)
 	mae = abs_sum / np.float32(len(paths))
 	bias = err_sum / np.float32(len(paths))
+	mse = sq_sum / len(paths)
 
 	data_vars = {
 		"n_samples": xr.DataArray(
@@ -200,7 +245,19 @@ def compute_model_stats(model_dir, times, variables=VARIABLES, num_workers=1, fi
 			bias[var_idx], dims=("y", "x"),
 			attrs={"long_name": f"Pixelwise mean (bias) of output_error_{var}", "units": units},
 		)
+		data_vars[f"mse_{var}"] = xr.DataArray(
+			mse[var_idx].astype(np.float32), dims=("y", "x"),
+			attrs={"long_name": f"Pixelwise mean squared error of output_error_{var}", "units": f"({units})^2"},
+		)
+		if land_mask is not None:
+			data_vars[f"mse_region_{var}"] = xr.DataArray(
+				np.concatenate(region_parts, axis=0)[:, var_idx], dims=("time", "region"),
+				attrs={"long_name": f"Per-hour mean squared error of output_error_{var} over the land / water (ocean + lake) pixels",
+					   "units": f"({units})^2"},
+			)
 	coords = {"time": np.array(times, dtype="datetime64[ns]")}
+	if land_mask is not None:
+		coords["region"] = ["land", "water"]
 	lat, lon = _read_latlon(paths[0])
 	if lat is not None and lat.shape == mae.shape[1:]:
 		coords["lat"] = (("y", "x"), lat.astype(np.float32))
@@ -218,17 +275,26 @@ def stats_filename(model_name, start_time, end_time):
 	return f"{model_name}_{start_time.strftime(TIME_FORMAT)}_{end_time.strftime(TIME_FORMAT)}.nc"
 
 
-def get_or_compute_model_stats(model_dir, times, output_dir, overwrite=False, **kwargs):
-	"""Load cached stats for a model if they match the requested times, otherwise compute and save them."""
+def get_or_compute_model_stats(model_dir, times, output_dir, overwrite=False, need_mse=False, **kwargs):
+	"""Load cached stats for a model if they match the requested times, otherwise compute and save them.
+
+	need_mse: also require the pixelwise mse_<var> maps (needed for land/water RMSE); stats files written before they were added
+	are recomputed in that case. If kwargs contains land_mask the file must also hold the per-hour land/water mean squared errors
+	(mse_region_<var>, input of the RMSE bootstrap by region); files without them are recomputed too."""
 	model_name = os.path.basename(os.path.normpath(model_dir))
 	out_path = os.path.join(output_dir, stats_filename(model_name, times[0], times[-1]))
 	if os.path.exists(out_path) and not overwrite:
 		cached = xr.load_dataset(out_path)
 		same_times = np.array_equal(cached.time.values, np.array(times, dtype="datetime64[ns]"))
-		required = [f"{stat}_{var}" for var in kwargs.get("variables", VARIABLES) for stat in ("rmse", "mae", "bias")]
+		stats = ("rmse", "mae", "bias", "mse") if need_mse else ("rmse", "mae", "bias")
+		required = [f"{stat}_{var}" for var in kwargs.get("variables", VARIABLES) for stat in stats]
+		if kwargs.get("land_mask") is not None:
+			required += [f"mse_region_{var}" for var in kwargs.get("variables", VARIABLES)]
 		if same_times and "n_samples" in cached and all(name in cached for name in required):
 			print(f"Loading cached stats: {out_path}")
 			return model_name, cached
+		if same_times and (need_mse or kwargs.get("land_mask") is not None):
+			print(f"Cached stats of {model_name} lack the pixelwise mse maps or per-hour land/water mse; recomputing.")
 	print(f"Computing stats for {model_name} ({len(times)} files)")
 	ds = compute_model_stats(model_dir, times, **kwargs)
 	save_stats(ds, out_path)
@@ -496,6 +562,119 @@ def find_stations_near(stations, lat, lon, radius_km):
 			station["held_out"] = bool(stations["held_out"][k])
 		nearby.append(station)
 	return nearby
+
+
+FAKE_STATION_UNIT_SCALE = {"t": 1.0, "q": 1e-3, "u10": 1.0, "v10": 1.0}  # offset in plot units -> file units (q: g/kg -> kg/kg)
+FAKE_STATION_MAX_SNAP_KM = 5.0  # a lat/lon further than this from every grid point is outside the domain
+
+
+def fake_station_dirname(spec):
+	"""Folder name of a fake station: fake_station_x_<x>_y_<y>."""
+	return f"fake_station_x_{spec['x']}_y_{spec['y']}"
+
+
+FAKE_STATION_TAG_ORDER = (("t", "t"), ("q", "q"), ("u10", "u"), ("v10", "v"))  # (variable, short name), fixed folder order
+
+
+def fake_station_tag(spec):
+	"""Folder name of a station's perturbation in t/q/u/v order, e.g. 't+1_q+0.05_u-1_v-0.5' ('background' if none).
+	Offsets are in plot units (t degC, q g/kg, winds m/s)."""
+	offsets = spec["offsets_display"]
+	parts = [f"{short}{offsets[var]:+g}" for var, short in FAKE_STATION_TAG_ORDER if var in offsets]
+	return "_".join(parts) if parts else "background"
+
+
+def fake_station_background(input_file, y, x, var, stats_path):
+	"""RTMA first-guess value of var at grid point (y, x) of a model input file, in the file's physical units (t degC, q kg/kg,
+	winds m/s): the background a fake station there is built from (de-normalized with the stats file)."""
+	import pandas as pd
+
+	stats = pd.read_csv(stats_path).set_index("variable")
+	vmin, vmax = float(stats.loc[f"rtma_ges_{var}", "min"]), float(stats.loc[f"rtma_ges_{var}", "max"])
+	with h5py.File(input_file, "r") as h5:
+		norm = float(h5[f"rtma_ges_{var}"][y, x])
+	return (norm + 1.0) * (vmax - vmin) / 2.0 + vmin
+
+
+def parse_fake_stations(index_specs, latlon_specs, lat2d, lon2d, variables=VARIABLES):
+	"""Fake station specs from command-line token lists.
+
+	index_specs: [["Y", "X", "t=+1", ...], ...]; latlon_specs: [["LAT", "LON", "t=+1", ...], ...] (lon -180..180 or 0..360;
+	snapped to the nearest grid point, which must be within FAKE_STATION_MAX_SNAP_KM). The "var=delta" tokens give the
+	perturbation of the RTMA background at that station in plot units (t in degC, q in g/kg, u10/v10 in m/s); variables
+	without a token report the background itself. Returns a list of dicts: y, x, lat, lon (grid point), snap_km,
+	offsets (file units, as insert_fake_stations wants) and offsets_display (plot units).
+	"""
+	lat2d, lon2d = np.asarray(lat2d, dtype=np.float64), (np.asarray(lon2d, dtype=np.float64) + 180) % 360 - 180
+
+	def split(tokens, n_coords, label):
+		if len(tokens) < n_coords:
+			raise ValueError(f"{label} needs {n_coords} coordinates, got {tokens}.")
+		offsets = {}
+		for token in tokens[n_coords:]:
+			var, sep, value = token.partition("=")
+			if not sep or var not in variables:
+				raise ValueError(f"{label}: expected var=delta with var in {list(variables)}, got {token!r}.")
+			if var in offsets:
+				raise ValueError(f"{label}: {var} is given twice.")
+			offsets[var] = float(value)
+		return tokens[:n_coords], offsets
+
+	specs = []
+	for tokens in index_specs or []:
+		(y, x), offsets = split(tokens, 2, "--fake_station")
+		y, x = int(y), int(x)
+		if not (0 <= y < lat2d.shape[0] and 0 <= x < lat2d.shape[1]):
+			raise ValueError(f"--fake_station ({y}, {x}) is outside the {lat2d.shape[0]}x{lat2d.shape[1]} grid.")
+		specs.append({"y": y, "x": x, "snap_km": 0.0, "offsets_display": offsets})
+	for tokens in latlon_specs or []:
+		(lat, lon), offsets = split(tokens, 2, "--fake_station_latlon")
+		lat, lon = float(lat), (float(lon) + 180) % 360 - 180
+		if not -90 <= lat <= 90:
+			raise ValueError(f"--fake_station_latlon latitude {lat} is outside -90..90.")
+		dist = haversine_km(lat, lon, lat2d, lon2d)
+		y, x = np.unravel_index(np.nanargmin(dist), dist.shape)
+		if dist[y, x] > FAKE_STATION_MAX_SNAP_KM:
+			raise ValueError(f"({lat}, {lon}) is {dist[y, x]:.1f} km from the nearest grid point: outside the domain.")
+		specs.append({"y": int(y), "x": int(x), "snap_km": float(dist[y, x]), "offsets_display": offsets})
+	if not specs:
+		raise ValueError("Give at least one --fake_station or --fake_station_latlon.")
+	keys = [(s["y"], s["x"]) for s in specs]
+	if len(set(keys)) != len(keys):
+		raise ValueError(f"Fake stations resolve to duplicate grid points: {keys}.")
+	for spec in specs:
+		spec["lat"], spec["lon"] = float(lat2d[spec["y"], spec["x"]]), float(lon2d[spec["y"], spec["x"]])
+		spec["offsets"] = {var: delta * FAKE_STATION_UNIT_SCALE[var] for var, delta in spec["offsets_display"].items()}
+	return specs
+
+
+def build_land_water_mask(lat2d, lon2d, scale="10m", chunk_rows=64):
+	"""Boolean land mask (True = land, False = ocean or lake) of the grid points, from the Natural Earth polygons in the
+	cartopy cache: land = inside the physical "land" polygons and not inside the "lakes" polygons. The RTMA grid has no
+	land-sea field (the GRIB files carry orography but no mask), and orography == 0 would label lakes as land.
+	lon2d may be 0..360 or -180..180; points are tested at their grid-point centre."""
+	import shapely
+	from cartopy.io import shapereader
+
+	lat2d = np.asarray(lat2d, dtype=np.float64)
+	lon2d = (np.asarray(lon2d, dtype=np.float64) + 180) % 360 - 180
+	box = shapely.box(float(lon2d.min()) - 1, float(lat2d.min()) - 1, float(lon2d.max()) + 1, float(lat2d.max()) + 1)
+
+	def clipped(name):  # clipping to the domain keeps the point-in-polygon tests fast
+		path = shapereader.natural_earth(resolution=scale, category="physical", name=name)
+		geoms = [shapely.intersection(shapely.make_valid(g), box) for g in shapereader.Reader(path).geometries()]
+		union = shapely.union_all([g for g in geoms if not g.is_empty])
+		shapely.prepare(union)
+		return union
+
+	land, lakes = clipped("land"), clipped("lakes")
+	mask = np.zeros(lat2d.shape, dtype=bool)
+	for start in range(0, lat2d.shape[0], chunk_rows):
+		rows = slice(start, start + chunk_rows)
+		x, y = lon2d[rows].ravel(), lat2d[rows].ravel()
+		inside = shapely.contains_xy(land, x, y) & ~shapely.contains_xy(lakes, x, y)
+		mask[rows] = inside.reshape(lat2d[rows].shape)
+	return mask
 
 
 def _geodesic_circle(lat, lon, radius_km, n_points=361):
@@ -781,12 +960,15 @@ def slice_indices(lat, lon, y, x, along, half_width_km):
 
 
 def plot_denial_slices(with_station, without_station, lat, lon, selected, obs, half_width_km, out_paths,
-					   title, subtitle, units, stations=None, ges=None, anl=None):
+					   title, subtitle, units, stations=None, ges=None, anl=None,
+					   with_label="With station", without_label="Station denied", obs_label="Station obs",
+					   diff_label="With minus without"):
 	"""Latitude and longitude slices through the denied station (out_paths = {"lat": path, "lon": path}).
 
 	Top panel: field with and without the station along the slice (plus the station's obs) and, when given,
 	the RTMA background (ges) and analysis (anl) fields as references; bottom panel: with minus without.
-	Stations from load_stations lying on slice pixels are marked.
+	Stations from load_stations lying on slice pixels are marked. with_label / without_label / obs_label rename the
+	two runs and the observation in the legend and diff_label the bottom axis (the fake-station experiment uses them).
 	"""
 	import matplotlib
 	matplotlib.use("Agg")
@@ -813,15 +995,15 @@ def plot_denial_slices(with_station, without_station, lat, lon, selected, obs, h
 
 		fig, (top, bottom) = plt.subplots(2, 1, figsize=(11, 7.5), sharex=True,
 										  gridspec_kw={"height_ratios": (3, 2)})
-		top.plot(coord, with_vals, color="#1f5f99", lw=1.6, label="With station")
-		top.plot(coord, without_vals, color="#d9822b", lw=1.6, ls="--", label="Station denied")
+		top.plot(coord, with_vals, color="#1f5f99", lw=1.6, label=with_label)
+		top.plot(coord, without_vals, color="#d9822b", lw=1.6, ls="--", label=without_label)
 		if ges is not None:
 			top.plot(coord, ges[ys, xs], color="#7b1fa2", lw=1.2, ls="-.", label="RTMA background (ges)")
 		if anl is not None:
 			top.plot(coord, anl[ys, xs], color="#2e7d32", lw=1.2, ls=":", label="RTMA analysis")
 		if np.isfinite(obs):
 			top.scatter(centre, obs, s=150, marker="*", facecolor="#f7e27a", edgecolor="#263238", zorder=5,
-						label=f"Station obs ({obs:.4g})")
+						label=f"{obs_label} ({obs:.4g})")
 		bottom.plot(coord, diff, color="#263238", lw=1.6)
 		bottom.axhline(0, color="#90a4ae", lw=0.8)
 		for ax in (top, bottom):
@@ -835,7 +1017,7 @@ def plot_denial_slices(with_station, without_station, lat, lon, selected, obs, h
 		top.legend(fontsize=9, loc="best")
 		top.set_title(f"Slice along {slice_label} (nearest grid point per "
 					  f"{'column' if along == 'lat' else 'row'}), +-{half_width_km:g} km", fontsize=10)
-		bottom.set_ylabel(f"With minus without [{units}]")
+		bottom.set_ylabel(f"{diff_label} [{units}]")
 		bottom.set_xlabel(coord_label)
 		secondary = top.secondary_xaxis("top", functions=(lambda c, c0=centre, k=km_per_deg: (c - c0) * k,
 														   lambda d, c0=centre, k=km_per_deg: c0 + d / k))
@@ -879,7 +1061,7 @@ def plot_rmse_timeseries(model_stats, variables, output_dir):
 		fig, ax = plt.subplots(figsize=(12, 4.5))
 		for i, (model_name, ds) in enumerate(model_stats.items()):
 			series = ds[f"rmse_{var}"]
-			_scatter_with_mean(ax, series.time.values, series.values * scale, f"C{i}", model_name)
+			_scatter_with_mean(ax, series.time.values, series.values * scale, f"C{i}", model_label(model_name))
 		ax.set_title(f"Domain-average RMSE: {var}")
 		ax.set_xlabel("Valid time (UTC)")
 		ax.set_ylabel(f"RMSE [{units}]")
@@ -896,10 +1078,13 @@ def plot_rmse_timeseries(model_stats, variables, output_dir):
 	return saved
 
 
-def plot_bar_charts(model_stats, variables, output_dir):
+def plot_bar_charts(model_stats, variables, output_dir, mask=None, region=None):
 	"""bar_chart_rmse_* and bar_chart_bias_* PNGs: one panel per variable, one bar per model, over all times and the whole domain.
 
 	RMSE = sqrt(time mean of rmse_<var>^2), exact because every hour covers the same pixels; bias = domain mean of bias_<var>.
+	With mask (bool grid) and region (a name such as "land" or "water") the same statistics are taken over the masked pixels only:
+	bias = mean of bias_<var> there, RMSE = sqrt(mean of the pixelwise mse_<var> there) (equal to the domain formula for an
+	all-True mask); the files are named bar_chart_{rmse,bias}_<region>_*.png.
 	"""
 	import matplotlib
 	matplotlib.use("Agg")
@@ -910,14 +1095,34 @@ def plot_bar_charts(model_stats, variables, output_dir):
 	tag = f"{first.attrs['start_time']}_{first.attrs['end_time']}"
 	names = list(model_stats)
 	colors = [f"C{i}" for i in range(len(names))]
-	stats = {
-		"rmse": {var: [float(np.sqrt(np.mean(np.square(ds[f"rmse_{var}"].values, dtype=np.float64))))
-						for ds in model_stats.values()] for var in variables},
-		"bias": {var: [float(ds[f"bias_{var}"].mean(dtype=np.float64)) for ds in model_stats.values()]
-				 for var in variables},
-	}
+	if mask is None:
+		stats = {
+			"rmse": {var: [float(np.sqrt(np.mean(np.square(ds[f"rmse_{var}"].values, dtype=np.float64))))
+							for ds in model_stats.values()] for var in variables},
+			"bias": {var: [float(ds[f"bias_{var}"].mean(dtype=np.float64)) for ds in model_stats.values()]
+					 for var in variables},
+		}
+		where, suffix = "Domain-average", ""
+	else:
+		mask = np.asarray(mask, dtype=bool)
+		for name, ds in model_stats.items():
+			if ds[f"bias_{variables[0]}"].shape != mask.shape:
+				raise ValueError(f"The mask {mask.shape} does not match the stats grid of {name} "
+								 f"{ds[f'bias_{variables[0]}'].shape}.")
+			missing = [var for var in variables if f"mse_{var}" not in ds]
+			if missing:
+				raise KeyError(f"{name} has no mse_{missing[0]} (stats computed before the land/water split was added); "
+							   "recompute it with --overwrite or get_or_compute_model_stats(need_mse=True).")
+		stats = {
+			"rmse": {var: [float(np.sqrt(ds[f"mse_{var}"].values[mask].mean(dtype=np.float64))) for ds in model_stats.values()]
+					 for var in variables},
+			"bias": {var: [float(ds[f"bias_{var}"].values[mask].mean(dtype=np.float64)) for ds in model_stats.values()]
+					 for var in variables},
+		}
+		where = f"{region.capitalize()}-only average ({int(mask.sum()):,} pixels, {100 * mask.mean():.1f} % of the domain)"
+		suffix = f"_{region}"
 	saved = []
-	for stat, label in (("rmse", "Domain-average RMSE vs RTMA analysis"), ("bias", "Domain-average bias vs RTMA analysis")):
+	for stat, label in (("rmse", f"{where} RMSE vs RTMA analysis"), ("bias", f"{where} bias vs RTMA analysis")):
 		fig, axes = plt.subplots(1, len(variables), figsize=(3.2 * len(variables) + 1, 4.5), squeeze=False)
 		for ax, var in zip(axes[0], variables):
 			scale, units = _plot_scale(var)
@@ -933,13 +1138,55 @@ def plot_bar_charts(model_stats, variables, output_dir):
 			ax.grid(axis="y", alpha=0.3)
 		fig.suptitle(f"{label}, {first.attrs['start_time']} to {first.attrs['end_time']} "
 					 f"({int(first.n_samples)} hours)", fontsize=11)
-		fig.legend(handles=[Patch(color=c, label=n) for c, n in zip(colors, names)], loc="lower center",
+		fig.legend(handles=[Patch(color=c, label=model_label(n)) for c, n in zip(colors, names)], loc="lower center",
 				   ncol=min(len(names), 2), fontsize=8, frameon=False)
 		fig.tight_layout(rect=(0, 0.06 * -(-len(names) // 2), 1, 1))
-		path = os.path.join(plot_subdir(output_dir, BAR_CHART_DIR), f"bar_chart_{stat}_{tag}.png")
+		path = os.path.join(plot_subdir(output_dir, BAR_CHART_DIR), f"bar_chart_{stat}{suffix}_{tag}.png")
 		fig.savefig(path, dpi=150)
 		plt.close(fig)
 		saved.append(path)
+	return saved
+
+
+def load_land_mask(path, lat=None, lon=None):
+	"""Land mask (bool, True = land; ocean and lakes are water) of the RTMA grid from the netCDF made by build_land_water_mask.py.
+	If the file does not exist and lat/lon are given it is built (build_land_water_mask) and saved there. When lat/lon are given
+	the grid of the mask is checked against them."""
+	if not os.path.exists(path):
+		if lat is None:
+			raise FileNotFoundError(f"{path} not found; run build_land_water_mask.py.")
+		print(f"Building the land/water mask {path} (Natural Earth 10 m polygons)")
+		land = build_land_water_mask(lat, lon)
+		os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+		xr.Dataset({"land": (("y", "x"), land.astype(np.uint8), {"long_name": "1 = land, 0 = ocean or lake"})}).to_netcdf(path)
+	with xr.open_dataset(path) as ds:
+		land = ds["land"].values.astype(bool)
+		mask_lat = ds["lat"].values if "lat" in ds else None
+	if lat is not None:
+		if land.shape != np.shape(lat):
+			raise ValueError(f"The land mask {land.shape} does not match the stats grid {np.shape(lat)}.")
+		if mask_lat is not None and np.nanmax(np.abs(mask_lat - np.asarray(lat))) > 1e-3:
+			raise ValueError(f"The latitudes of {path} differ from the stats grid; it was made for another grid.")
+	return land
+
+
+def plot_land_water_bar_charts(model_stats, variables, output_dir, land_mask):
+	"""bar_chart_{rmse,bias}_{land,water}_[start]_[end].png (4 files): the bulk bar charts over land pixels only and over water
+	pixels (ocean and lakes) only. Also prints, per model and variable, the check that the land and water mean squared errors
+	recombine (area-weighted) into the whole-domain RMSE of the existing stats."""
+	land_mask = np.asarray(land_mask, dtype=bool)
+	worst = 0.0
+	for name, ds in model_stats.items():
+		for var in variables:
+			mse = ds[f"mse_{var}"].values.astype(np.float64)
+			combined = np.sqrt(land_mask.mean() * mse[land_mask].mean() + (~land_mask).mean() * mse[~land_mask].mean())
+			domain = np.sqrt(np.mean(np.square(ds[f"rmse_{var}"].values, dtype=np.float64)))
+			worst = max(worst, abs(combined / domain - 1))
+	print(f"Land/water consistency: land + water MSE recombine to the domain RMSE within {worst:.2e} (relative)"
+		  f"{'' if worst < 1e-3 else '  <-- CHECK'}")
+	saved = []
+	for region, mask in (("land", land_mask), ("water", ~land_mask)):
+		saved += plot_bar_charts(model_stats, variables, output_dir, mask=mask, region=region)
 	return saved
 
 
@@ -963,7 +1210,7 @@ def plot_heldout_rmse_timeseries(ds, variables, output_dir, show_anl_panel=True)
 		for ax, (name, label) in zip(axes, panels):
 			for i, model in enumerate(ds[name].model.values):
 				series = ds[name].sel(model=model)
-				_scatter_with_mean(ax, series.time.values, series.values * scale, f"C{i}", model)
+				_scatter_with_mean(ax, series.time.values, series.values * scale, f"C{i}", model_label(model))
 			ax.set_title(f"Held-out station RMSE {label}: {var}")
 			ax.set_ylabel(f"RMSE [{units}]")
 			ax.grid(alpha=0.3)
@@ -987,6 +1234,37 @@ def plot_heldout_rmse_timeseries(ds, variables, output_dir, show_anl_panel=True)
 	return saved
 
 
+def plot_heldout_rmse_boxplots(ds, variables, output_dir):
+	"""bar_chart_rmse_heldout_obs_<var>.png in output_dir/bar_charts: box-and-whisker plots of the held-out station RMSE.
+
+	One figure per variable with a box per model and a last one for the RTMA analysis, all against the station observations at
+	the held-out stations (rmse_obs_<var>, rmse_rtma_anl_obs_<var> of the held-out stats). A box is the distribution of the
+	hourly RMSE (one value per hour, over that hour's held-out stations; hours without common held-out stations are left
+	out), so no bootstrap is used: box 25-75 %, whiskers 2.5-97.5 % of the hourly values, diamond = their mean (the
+	line in the held-out RMSE time series). Colours as in the RMSE bar charts, the RTMA analysis in the colour used for it in
+	the correlation plots."""
+	out_dir = plot_subdir(output_dir, BAR_CHART_DIR)
+	n_mean = float(ds.n_heldout.where(ds.n_heldout > 0).mean())
+	footnote = ("RMSE vs the station observations at the held-out stations, one value per hour "
+				f"(mean {n_mean:.0f} stations/hour). Box: 25-75 %, whiskers: 2.5-97.5 % of the hourly values; "
+				"diamond: their mean. No bootstrap.")
+	saved = []
+	for var in variables:
+		scale, units = _plot_scale(var)
+		series = []
+		for m, model in enumerate(ds[f"rmse_obs_{var}"].model.values):
+			values = ds[f"rmse_obs_{var}"].sel(model=model).values.astype(np.float64) * scale
+			series.append((model_label(model), values, f"C{m}"))
+		series.append(("RTMA analysis", ds[f"rmse_rtma_anl_obs_{var}"].values.astype(np.float64) * scale, CORR_REF_COLORS["anl"]))
+		series = [(name, values[np.isfinite(values)], color) for name, values, color in series]
+		series = [(name, values, float(values.mean()), color) for name, values, color in series]
+		path = os.path.join(out_dir, f"bar_chart_rmse_heldout_obs_{var}.png")
+		_plot_corr_boxes(series, f"$\\mathbf{{{var}}}$ (RMSE vs held-out station obs)", path, footnote,
+						 ylabel=f"RMSE [{units}]", value_label="mean RMSE")
+		saved.append(path)
+	return saved
+
+
 def plot_heldout_radial(ds, variables, output_dir):
 	"""Per variable, two PNGs of RMSE vs distance from held-out stations:
 	heldout_radial_obs_* (models and RTMA analysis vs station obs) and heldout_radial_anl_* (models vs RTMA analysis).
@@ -1006,7 +1284,7 @@ def plot_heldout_radial(ds, variables, output_dir):
 			fig, ax = plt.subplots(figsize=(9, 5.5))
 			field = ds[f"radial_rmse_{kind}_{var}"] * scale
 			for model in field.model.values:
-				ax.plot(ds.radius.values, field.sel(model=model).values, lw=1.4, marker=".", ms=4, label=model)
+				ax.plot(ds.radius.values, field.sel(model=model).values, lw=1.4, marker=".", ms=4, label=model_label(model))
 			if kind == "obs":
 				ax.plot(ds.radius.values, ds[f"radial_rmse_rtma_anl_obs_{var}"].values * scale, "k--", lw=1.4,
 						label="RTMA analysis")
@@ -1063,25 +1341,41 @@ def _corr_shifts(path, variables):
 	return shifts
 
 
-def _corr_chunk(paths, variables, shifts):
-	"""(n_files, n_variables, 3 pairs, 5) correlation sums for a chunk of files."""
+def _pair_sums(flat):
+	"""(3 pairs, 5) correlation sums of the flattened (shifted) fields {name: 1-D array} for the CORR_PAIRS."""
+	total = {name: x.sum() for name, x in flat.items()}
+	square = {name: x @ x for name, x in flat.items()}
+	return np.array([(total[a], total[b], square[a], square[b], flat[a] @ flat[b]) for a, b in CORR_PAIRS])
+
+
+def _corr_chunk(paths, variables, shifts, land_mask=None):
+	"""(n_files, n_variables, 3 pairs, 5) correlation sums for a chunk of files. With land_mask (bool grid) also the sums over
+	the land and over the water pixels, (n_files, n_variables, 2 regions [land, water], 3 pairs, 5); else that second item is None."""
 	out = np.zeros((len(paths), len(variables), len(CORR_PAIRS), len(CORR_STAT_NAMES)))
+	out_region = None
+	if land_mask is not None:
+		land_flat = np.asarray(land_mask, dtype=bool).ravel()
+		regions = (land_flat, ~land_flat)
+		out_region = np.zeros((len(paths), len(variables), len(regions), len(CORR_PAIRS), len(CORR_STAT_NAMES)))
 	for f_idx, path in enumerate(paths):
 		with h5py.File(path, "r") as h5:
 			for v_idx, var in enumerate(variables):
 				fields = dict(zip(CORR_FIELDS, _read_corr_fields(h5, var, path)))
 				flat = {name: field.ravel() - shifts[v_idx, i] for i, (name, field) in enumerate(fields.items())}
-				total = {name: x.sum() for name, x in flat.items()}
-				square = {name: x @ x for name, x in flat.items()}
-				for k, (a, b) in enumerate(CORR_PAIRS):
-					out[f_idx, v_idx, k] = (total[a], total[b], square[a], square[b], flat[a] @ flat[b])
+				out[f_idx, v_idx] = _pair_sums(flat)
 				if not np.isfinite(out[f_idx, v_idx]).all():
 					raise ValueError(f"{path}: non-finite values in the {var} fields; model output is expected to be complete.")
-	return out
+				if out_region is not None:
+					if land_flat.size != flat["model"].size:
+						raise ValueError(f"{path}: the land mask ({land_flat.size} points) does not match the grid ({flat['model'].size}).")
+					for r_idx, region in enumerate(regions):
+						out_region[f_idx, v_idx, r_idx] = _pair_sums({name: x[region] for name, x in flat.items()})
+	return out, out_region
 
 
-def compute_correlation_stats(model_dir, times, variables=VARIABLES, num_workers=1, files_per_task=None):
-	"""Per-hour correlation sums (see CORR_PAIRS) of one model over the given times."""
+def compute_correlation_stats(model_dir, times, variables=VARIABLES, num_workers=1, files_per_task=None, land_mask=None):
+	"""Per-hour correlation sums (see CORR_PAIRS) of one model over the given times; with land_mask (bool grid, True = land) also
+	the sums over land and over water pixels (corr_sums_region, n_pixels_region)."""
 	paths = [model_file_path(model_dir, t) for t in times]
 	variables = tuple(variables)
 	shifts = _corr_shifts(paths[0], variables)
@@ -1095,28 +1389,39 @@ def compute_correlation_stats(model_dir, times, variables=VARIABLES, num_workers
 	if num_workers > 1:
 		with ProcessPoolExecutor(num_workers, mp_context=mp.get_context("spawn")) as pool:
 			# map preserves chunk order, keeping rows aligned with times
-			results = pool.map(_corr_chunk, chunks, [variables] * len(chunks), [shifts] * len(chunks))
+			results = pool.map(_corr_chunk, chunks, [variables] * len(chunks), [shifts] * len(chunks), [land_mask] * len(chunks))
 			for done, result in enumerate(results, 1):
 				parts.append(result)
 				print(f"  {name} correlation sums: {min(done * files_per_task, len(paths))}/{len(paths)} files", flush=True)
 	else:
 		for done, chunk in enumerate(chunks, 1):
-			parts.append(_corr_chunk(chunk, variables, shifts))
+			parts.append(_corr_chunk(chunk, variables, shifts, land_mask))
 			print(f"  {name} correlation sums: {min(done * files_per_task, len(paths))}/{len(paths)} files", flush=True)
+	data_vars = {
+		"corr_sums": xr.DataArray(
+			np.concatenate([p[0] for p in parts], axis=0), dims=("time", "var", "pair", "stat"),
+			attrs={"long_name": "Per-hour sums for the all-pixel Pearson correlation: sum x, sum y, sum x^2, "
+								"sum y^2, sum x*y of the shifted fields"},
+		),
+		"shift": xr.DataArray(shifts, dims=("var", "field"), attrs={"long_name": "Constant subtracted before summing"}),
+		"n_pixels": xr.DataArray(np.int64(n_pixels), attrs={"long_name": "Number of pixels per hour"}),
+	}
+	coords = {
+		"time": np.array(times, dtype="datetime64[ns]"), "var": list(variables),
+		"pair": list(CORR_PAIR_NAMES), "stat": list(CORR_STAT_NAMES), "field": list(CORR_FIELDS),
+	}
+	if land_mask is not None:
+		n_land = int(np.count_nonzero(land_mask))
+		data_vars["corr_sums_region"] = xr.DataArray(
+			np.concatenate([p[1] for p in parts], axis=0), dims=("time", "var", "region", "pair", "stat"),
+			attrs={"long_name": "Same sums as corr_sums over the land and over the water (ocean + lake) pixels only"},
+		)
+		data_vars["n_pixels_region"] = xr.DataArray(np.array([n_land, n_pixels - n_land], dtype=np.int64), dims=("region",),
+													attrs={"long_name": "Number of land / water pixels per hour"})
+		coords["region"] = ["land", "water"]
 	return xr.Dataset(
-		{
-			"corr_sums": xr.DataArray(
-				np.concatenate(parts, axis=0), dims=("time", "var", "pair", "stat"),
-				attrs={"long_name": "Per-hour sums for the all-pixel Pearson correlation: sum x, sum y, sum x^2, "
-									"sum y^2, sum x*y of the shifted fields"},
-			),
-			"shift": xr.DataArray(shifts, dims=("var", "field"), attrs={"long_name": "Constant subtracted before summing"}),
-			"n_pixels": xr.DataArray(np.int64(n_pixels), attrs={"long_name": "Number of pixels per hour"}),
-		},
-		coords={
-			"time": np.array(times, dtype="datetime64[ns]"), "var": list(variables),
-			"pair": list(CORR_PAIR_NAMES), "stat": list(CORR_STAT_NAMES), "field": list(CORR_FIELDS),
-		},
+		data_vars,
+		coords=coords,
 		attrs={
 			"model_dir": os.path.abspath(model_dir),
 			"definition": "model = output_<var>; ges = output_<var> - output_residual_<var>; anl = rtma_anl_<var>",
@@ -1128,16 +1433,22 @@ def compute_correlation_stats(model_dir, times, variables=VARIABLES, num_workers
 
 
 def get_or_compute_correlation_stats(model_dir, times, output_dir, overwrite=False, **kwargs):
-	"""Load the cached correlation sums of a model if they match the requested times and variables, else compute them."""
+	"""Load the cached correlation sums of a model if they match the requested times and variables, else compute them.
+
+	If kwargs contains land_mask the cache must also hold the land/water sums (corr_sums_region); a cache without them is
+	recomputed (one more pass over the files), since the sums cannot be split afterwards."""
 	model_name = os.path.basename(os.path.normpath(model_dir))
 	variables = list(kwargs.get("variables", VARIABLES))
 	out_path = os.path.join(output_dir, stats_filename(f"correlation_{model_name}", times[0], times[-1]))
 	if os.path.exists(out_path) and not overwrite:
 		cached = xr.load_dataset(out_path)
 		same_times = np.array_equal(cached.time.values, np.array(times, dtype="datetime64[ns]"))
-		if same_times and all(var in cached["var"].values for var in variables):
+		has_regions = kwargs.get("land_mask") is None or "corr_sums_region" in cached
+		if same_times and all(var in cached["var"].values for var in variables) and has_regions:
 			print(f"Loading cached correlation sums: {out_path}")
 			return model_name, cached.sel(var=variables)
+		if same_times and not has_regions:
+			print(f"Cached correlation sums of {model_name} lack the land/water sums; recomputing.")
 	print(f"Computing correlation sums for {model_name} ({len(times)} files)")
 	ds = compute_correlation_stats(model_dir, times, **kwargs)
 	save_stats(ds, out_path)
@@ -1152,6 +1463,23 @@ def _corr_from_sums(sums, n):
 		return (sxy - sx * sy / n) / np.sqrt((sxx - sx * sx / n) * (syy - sy * sy / n))
 
 
+def _bootstrap_blocks(times, n_boot, block_days, seed):
+	"""Block structure shared by the correlation and RMSE bootstraps: (starts, weights, n_blocks).
+
+	Hours (times, sorted) are grouped into consecutive blocks of block_days days; starts = index of each block's first hour;
+	weights (n_boot, n_blocks) = how often each block is drawn in each replicate (n_blocks draws with replacement)."""
+	day = (times.astype("datetime64[D]") - times[0].astype("datetime64[D]")).astype(np.int64)
+	block = day // int(block_days)
+	starts = np.flatnonzero(np.diff(block, prepend=block[0] - 1))  # times are sorted, so blocks are contiguous
+	n_blocks = starts.size
+	if n_blocks < 20:
+		print(f"WARNING: only {n_blocks} bootstrap blocks; the resampled distribution is very coarse and the box widths "
+			  "are not reliable. Use a longer period or shorter --corr_block_days.")
+	rng = np.random.default_rng(seed)
+	weights = rng.multinomial(n_blocks, np.full(n_blocks, 1.0 / n_blocks), size=n_boot).astype(np.float64)
+	return starts, weights, int(n_blocks)
+
+
 def _block_bootstrap(sums, n_t, times, n_boot, block_days, seed):
 	"""Pooled correlation and its block-bootstrap distribution.
 
@@ -1160,29 +1488,64 @@ def _block_bootstrap(sums, n_t, times, n_boot, block_days, seed):
 	with replacement and adds their sums. Replicate r uses the SAME blocks for every K, V and P. Returns point (K, V, P),
 	boot (n_boot, K, V, P) and the number of blocks.
 	"""
-	day = (times.astype("datetime64[D]") - times[0].astype("datetime64[D]")).astype(np.int64)
-	block = day // int(block_days)
-	starts = np.flatnonzero(np.diff(block, prepend=block[0] - 1))  # times are sorted, so blocks are contiguous
-	n_blocks = starts.size
-	if n_blocks < 20:
-		print(f"WARNING: only {n_blocks} bootstrap blocks; the resampled distribution is very coarse and the box widths "
-			  "are not reliable. Use a longer period or shorter --corr_block_days.")
+	starts, weights, n_blocks = _bootstrap_blocks(times, n_boot, block_days, seed)
 	point = _corr_from_sums(sums.sum(axis=1), n_t.sum(axis=1)[:, None, None])
 	block_sums = np.add.reduceat(sums, starts, axis=1)  # (K, n_blocks, V, P, 5)
 	block_n = np.add.reduceat(n_t, starts, axis=1)  # (K, n_blocks)
-	rng = np.random.default_rng(seed)
-	weights = rng.multinomial(n_blocks, np.full(n_blocks, 1.0 / n_blocks), size=n_boot).astype(np.float64)
 	rep_sums = np.tensordot(weights, block_sums, axes=([1], [1]))  # (n_boot, K, V, P, 5)
 	rep_n = weights @ block_n.T  # (n_boot, K)
-	return point, _corr_from_sums(rep_sums, rep_n[:, :, None, None]), int(n_blocks)
+	return point, _corr_from_sums(rep_sums, rep_n[:, :, None, None]), n_blocks
 
 
-def correlation_bootstrap(corr_stats, n_boot=10000, block_days=1, seed=0):
+def rmse_bootstrap(model_stats, variables, n_boot=10000, block_days=1, seed=0, land_mask=None, region=None):
+	"""Whole-period RMSE vs the RTMA analysis of every model and its block-bootstrap distribution.
+
+	model_stats = {model name: dataset from compute_model_stats}; all must cover the same hours. The blocks are the same as in
+	correlation_bootstrap for the same n_boot, block_days and seed. Per hour the squared error summed over the pixels is the
+	per-hour mean squared error times the number of pixels; a replicate's RMSE is sqrt(sum over its drawn hours / (pixels x
+	hours)). Whole domain (default) uses rmse_<var>(time); region = "land" or "water" uses mse_region_<var> (stats made with a
+	land mask) and needs land_mask to count that region's pixels. Returns a dict with models, variables, point (model, var),
+	boot (n_boot, model, var), region and n_pixels."""
+	names = list(model_stats)
+	times = model_stats[names[0]].time.values
+	for name in names[1:]:
+		if not np.array_equal(model_stats[name].time.values, times):
+			raise ValueError(f"{name} does not cover the same hours as {names[0]}.")
+	first = model_stats[names[0]]
+	if region is None:
+		mse = np.stack([[np.square(ds[f"rmse_{var}"].values.astype(np.float64)) for var in variables]
+						for ds in model_stats.values()], axis=0)  # (M, V, T)
+		n_pix = first[f"mae_{variables[0]}"].size
+	else:
+		if land_mask is None:
+			raise ValueError("land_mask is needed to count the pixels of the region.")
+		for name, ds in model_stats.items():
+			if any(f"mse_region_{var}" not in ds for var in variables):
+				raise KeyError(f"{name} has no per-hour land/water mean squared error; compute the stats with a land mask.")
+		mse = np.stack([[ds[f"mse_region_{var}"].sel(region=region).values.astype(np.float64) for var in variables]
+						for ds in model_stats.values()], axis=0)  # (M, V, T)
+		land_mask = np.asarray(land_mask, dtype=bool)
+		n_pix = int(land_mask.sum() if region == "land" else (~land_mask).sum())
+	mse = np.moveaxis(mse, -1, 1)  # (M, T, V)
+	starts, weights, n_blocks = _bootstrap_blocks(times, n_boot, block_days, seed)
+	point = np.sqrt(mse.mean(axis=1))
+	block_sums = np.add.reduceat(mse, starts, axis=1)  # (M, n_blocks, V), sums of per-hour mean squared errors
+	block_hours = np.diff(np.append(starts, times.size)).astype(np.float64)
+	rep_sums = np.tensordot(weights, block_sums, axes=([1], [1]))  # (n_boot, M, V)
+	rep_hours = weights @ block_hours  # (n_boot,)
+	boot = np.sqrt(rep_sums / rep_hours[:, None, None])
+	return {"models": names, "variables": list(variables), "point": point, "boot": boot, "n_boot": int(n_boot),
+			"block_days": int(block_days), "n_blocks": n_blocks, "n_hours": int(times.size), "region": region,
+			"n_pixels": int(n_pix)}
+
+
+def correlation_bootstrap(corr_stats, n_boot=10000, block_days=1, seed=0, region=None):
 	"""Pooled all-pixel, all-hour correlation of every model and its block-bootstrap distribution.
 
 	corr_stats = {model name: dataset from compute_correlation_stats}; all must cover the same hours (see
-	_block_bootstrap; the resampled blocks are shared by all models). Returns a dict with models, variables, pairs,
-	point (model, var, pair) and boot (n_boot, model, var, pair).
+	_block_bootstrap; the resampled blocks are shared by all models). region = "land" or "water" restricts the correlation to
+	those pixels (needs the datasets made with a land mask); the default is all pixels. Returns a dict with models,
+	variables, pairs, region, point (model, var, pair) and boot (n_boot, model, var, pair).
 	"""
 	names = list(corr_stats)
 	first = corr_stats[names[0]]
@@ -1191,18 +1554,26 @@ def correlation_bootstrap(corr_stats, n_boot=10000, block_days=1, seed=0):
 		if not np.array_equal(corr_stats[name].time.values, times):
 			raise ValueError(f"{name} does not cover the same hours as {names[0]}.")
 	variables = [str(v) for v in first["var"].values]
-	sums = np.stack([corr_stats[name]["corr_sums"].values for name in names])  # (M, T, V, P, 5)
-	n_pix = np.array([int(corr_stats[name]["n_pixels"]) for name in names], dtype=np.float64)
+	if region is None:
+		sums = np.stack([corr_stats[name]["corr_sums"].values for name in names])  # (M, T, V, P, 5)
+		n_pix = np.array([int(corr_stats[name]["n_pixels"]) for name in names], dtype=np.float64)
+	else:
+		for name in names:
+			if "corr_sums_region" not in corr_stats[name]:
+				raise KeyError(f"{name} has no land/water correlation sums; compute them with a land mask.")
+		sums = np.stack([corr_stats[name]["corr_sums_region"].sel(region=region).values for name in names])
+		n_pix = np.array([int(corr_stats[name]["n_pixels_region"].sel(region=region)) for name in names], dtype=np.float64)
 	point, boot, n_blocks = _block_bootstrap(sums, np.repeat(n_pix[:, None], times.size, axis=1), times, n_boot, block_days, seed)
 	return {"models": names, "variables": variables, "pairs": list(CORR_PAIR_NAMES), "point": point, "boot": boot,
-			"n_boot": int(n_boot), "block_days": int(block_days), "n_blocks": n_blocks, "n_hours": int(times.size)}
+			"n_boot": int(n_boot), "block_days": int(block_days), "n_blocks": n_blocks, "n_hours": int(times.size),
+			"region": region, "n_pixels": int(n_pix[0])}
 
 
-def _plot_corr_boxes(series, title, path, footnote):
-	"""Box-and-whisker figure of bootstrap correlation distributions; series = [(name, replicates, full-sample value, color)].
+def _plot_corr_boxes(series, title, path, footnote, ylabel="CORR", value_label="corr", value_fmt=".4f"):
+	"""Box-and-whisker figure of bootstrap distributions; series = [(name, replicates, full-sample value, color)].
 
 	Box 25-75 %, whiskers 2.5-97.5 %, diamond = full-sample value; the legend (below the axes, stacked) lists each box
-	with its full-sample correlation.
+	with its full-sample value (labelled value_label, formatted with value_fmt). Used for the correlation and RMSE plots.
 	"""
 	import matplotlib
 	matplotlib.use("Agg")
@@ -1213,7 +1584,7 @@ def _plot_corr_boxes(series, title, path, footnote):
 	quantiles = [np.percentile(s[1], [2.5, 25, 50, 75, 97.5]) for s in series]
 	n_bars = len(series)
 	# legend (stacked) and footnote go underneath the axes; the figure grows with the number of entries and the label length
-	labels = [f"{s[0]} (corr: {s[2]:.4f})" for s in series]
+	labels = [f"{s[0]} ({value_label}: {s[2]:{value_fmt}})" for s in series]
 	fig_w = max(4.5, 0.9 * n_bars + 2.5, 0.075 * max(len(t) for t in labels) + 1.0)  # ~0.075 in/char at 9 pt
 	foot_lines = textwrap.wrap(footnote, width=int(fig_w * 20))
 	plot_h, legend_h, foot_h = 5.0, 0.2 * n_bars + 0.15, 0.11 * len(foot_lines) + 0.15
@@ -1236,7 +1607,7 @@ def _plot_corr_boxes(series, title, path, footnote):
 	y_lo, y_hi = ax.get_ylim()
 	decimals = max(3, int(np.ceil(-np.log10((y_hi - y_lo) / 5))) + 1)
 	ax.yaxis.set_major_formatter(FormatStrFormatter(f"%.{decimals}f"))
-	ax.set_ylabel("CORR", fontsize=12)
+	ax.set_ylabel(ylabel, fontsize=12)
 	ax.set_title(title, fontsize=14)
 	for side in ("top", "right", "bottom"):
 		ax.spines[side].set_visible(False)
@@ -1247,7 +1618,7 @@ def _plot_corr_boxes(series, title, path, footnote):
 	fig.tight_layout(rect=(0, foot_frac + legend_frac, 1, 1))
 	fig.savefig(path, dpi=150)
 	plt.close(fig)
-	print(f"\n{os.path.basename(path)}: full-sample value [2.5%, 97.5% bootstrap]")
+	print(f"\n{os.path.basename(path)}: diamond value [2.5%, 97.5% quantile]")
 	for s, q in zip(series, quantiles):
 		print(f"  {s[0]:<60} {s[2]:.5f} [{q[0]:.5f}, {q[4]:.5f}]")
 
@@ -1261,25 +1632,54 @@ def plot_correlation_bar_charts(boot, variables, output_dir):
 
 	One figure per reference field (RTMA ges or anl) and variable; a box per model (its correlation with the reference)
 	plus a last box for the other RTMA field's correlation with the reference. A box is the block-bootstrap distribution
-	of the all-pixel, all-hour correlation (see _plot_corr_boxes).
+	of the all-pixel, all-hour correlation (see _plot_corr_boxes). If boot was made for a region (land or water) the figures are
+	bar_chart_correlation_{ges,anl}_<region>_<var>.png and the correlation is over that region's pixels only.
 	"""
 	models, n_boot = boot["models"], boot["n_boot"]
 	ges_anl = boot["pairs"].index("ges-anl")
 	out_dir = plot_subdir(output_dir, BAR_CHART_DIR)
+	region = boot.get("region")
+	pixels = "all-pixel" if region is None else f"{region}-pixel"
 	footnote = (f"Box: 25-75 %, whiskers: 2.5-97.5 % of {n_boot:,} block-bootstrap resamples ({boot['block_days']}-day blocks, "
-				f"{boot['n_blocks']} blocks) of the all-pixel, all-hour correlation; diamond: full-sample value.")
+				f"{boot['n_blocks']} blocks) of the {pixels}, all-hour correlation; diamond: full-sample value.")
 	saved = []
 	for ref, other in (("ges", "anl"), ("anl", "ges")):
 		pair = boot["pairs"].index(f"model-{ref}")
 		for var in variables:
 			v = boot["variables"].index(var)
-			series = [(name, boot["boot"][:, m, v, pair], boot["point"][m, v, pair], CORR_PALETTE[m % len(CORR_PALETTE)])
+			series = [(model_label(name), boot["boot"][:, m, v, pair], boot["point"][m, v, pair], CORR_PALETTE[m % len(CORR_PALETTE)])
 					  for m, name in enumerate(models)]
 			# the other RTMA field's correlation with the reference does not depend on the model
 			series.append((f"RTMA {other}", boot["boot"][:, 0, v, ges_anl], boot["point"][0, v, ges_anl], CORR_REF_COLORS[other]))
-			path = os.path.join(out_dir, f"bar_chart_correlation_{ref}_{var}.png")
-			_plot_corr_boxes(series, f"$\\mathbf{{{var}}}$ (correlation with RTMA {ref})", path, footnote)
+			path = os.path.join(out_dir, f"bar_chart_correlation_{ref}{'' if region is None else '_' + region}_{var}.png")
+			area = "" if region is None else f"{region}-only "
+			_plot_corr_boxes(series, f"$\\mathbf{{{var}}}$ ({area}correlation with RTMA {ref})", path, footnote)
 			saved.append(path)
+	return saved
+
+
+def plot_rmse_boxplots(boot, output_dir):
+	"""bar_chart_rmse_bootstrap[_<region>]_<var>.png in output_dir/bar_charts: box-and-whisker plots of the whole-period RMSE.
+
+	One figure per variable with a box per model (the colours of the RMSE bar charts); a box is the block-bootstrap distribution
+	of the all-hour RMSE vs the RTMA analysis from rmse_bootstrap (same blocks as the correlation boxes, layout of
+	_plot_corr_boxes). If boot was made for a region (land or water) the figures carry the region in the file name and title."""
+	models, n_boot = boot["models"], boot["n_boot"]
+	region = boot.get("region")
+	out_dir = plot_subdir(output_dir, BAR_CHART_DIR)
+	area = "domain" if region is None else f"{region}-pixel ({boot['n_pixels']:,} pixels)"
+	footnote = (f"Box: 25-75 %, whiskers: 2.5-97.5 % of {n_boot:,} block-bootstrap resamples ({boot['block_days']}-day blocks, "
+				f"{boot['n_blocks']} blocks) of the {area} RMSE vs the RTMA analysis over {boot['n_hours']:,} hours; "
+				"diamond: full-sample value.")
+	saved = []
+	for v, var in enumerate(boot["variables"]):
+		scale, units = _plot_scale(var)
+		series = [(model_label(name), boot["boot"][:, m, v] * scale, boot["point"][m, v] * scale, f"C{m}") for m, name in enumerate(models)]
+		path = os.path.join(out_dir, f"bar_chart_rmse_bootstrap{'' if region is None else '_' + region}_{var}.png")
+		where = "" if region is None else f"{region}-only "
+		_plot_corr_boxes(series, f"$\\mathbf{{{var}}}$ ({where}RMSE vs RTMA analysis)", path, footnote,
+						 ylabel=f"RMSE [{units}]", value_label="RMSE")
+		saved.append(path)
 	return saved
 
 
@@ -1443,11 +1843,620 @@ def plot_heldout_correlation_bar_charts(boot, variables, output_dir):
 				color = CORR_PALETTE[s_idx % len(CORR_PALETTE)]
 			else:
 				color = CORR_REF_COLORS[name.split()[-1]]
-			series.append((name, boot["boot"][:, v, s_idx], boot["point"][v, s_idx], color))
+			series.append((model_label(name), boot["boot"][:, v, s_idx], boot["point"][v, s_idx], color))
 		path = os.path.join(out_dir, f"{HELDOUT_CORR_BAR_PREFIX}_{var}.png")
 		_plot_corr_boxes(series, f"$\\mathbf{{{var}}}$ (correlation with held-out station obs)", path, footnote)
 		saved.append(path)
 	return saved
+
+
+# ==================================================================================================================
+# Oklahoma Mesonet observations (ioda_msonet.nc)
+#
+# Structure of ioda_msonet.nc (one file per RTMA cycle hour H, <root>/rtma.YYYYMMDD/HH/ioda_bufr/det/; IODA ObsGroup, one
+# dimension "Location"; ~230k-500k rows, all mesonet providers of CONUS together):
+#   MetaData/dataProviderOrigin  provider tag (string): "OK-Meso" is the Oklahoma Mesonet (~107 stations per file, no
+#                                other provider uses the tag; MesoWest/SYNOPTIC/HADS sites in Oklahoma are NOT Mesonet)
+#   MetaData/stationIdentification  4-letter Mesonet station ID ("BURN", "IDAB", ...)
+#   MetaData/latitude, longitude    degrees; longitude is 0-360 (Oklahoma is 257-265.4 E)
+#   MetaData/dateTime               seconds since 1970-01-01 UTC (int64)
+#   MetaData/stationElevation       m; MetaData/height is the sensor height/elevation (equal to station elevation for T/q)
+#   ObsValue/{airTemperature [K], specificHumidity [kg/kg], windEastward, windNorthward [m/s], dewpointTemperature [K]}
+#   QualityMarker/<same names>      prepbufr quality markers (Oklahoma rows: 2, a few 3); fill value 2147483647
+# Each station-time is split over TWO rows: one holds airTemperature, specificHumidity (and dewpoint), the other holds the
+# winds; the missing entries of each row are the fill value. Reports come every ~15 min (xx:35, xx:50, xx:05 (:04:59), xx:20
+# (:19:59)), i.e. the file of hour H holds times from about H-25 min to H+20 min (3 or 4 report times, depending on latency).
+# The dataset builder (data_preparation_ges) reads the files of hours H, H-1, H-2, merges the two rows per station-time
+# (groupby first), requires T, q, u and v to ALL have quality marker in {0, 1, 2, 3}, snaps the station to the nearest RTMA
+# pixel (<= 10 km), keeps for every pixel and target hour (ceil of the report time) the report closest to the hour within
+# 30 min BEFORE it, and converts T to deg C.
+# ==================================================================================================================
+MESONET_IODA_ROOT = "/scratch4/BMC/wrfruc/Micah.Craine/adaf_3yr/ioda/com/rtma/v2.1.4"
+MESONET_FILENAME = "ioda_msonet.nc"
+OK_MESONET_PROVIDER = "OK-Meso"
+MESONET_CHANNELS = {"airTemperature": "t", "specificHumidity": "q", "windEastward": "u10", "windNorthward": "v10"}
+MESONET_GOOD_QM = (0, 1, 2, 3)  # same set the dataset builder accepts
+MESONET_QM_FILLVALUE = 2147483647
+MESONET_FLOAT_FILLVALUE = 1e36  # fill is 3.4e38; anything above this is missing
+MESONET_TIME_FILLVALUE = np.iinfo(np.int64).max
+
+
+def mesonet_file_path(cycle_time, ioda_root=MESONET_IODA_ROOT):
+	"""ioda_msonet.nc of the RTMA cycle hour cycle_time (datetime)."""
+	return os.path.join(ioda_root, f"rtma.{cycle_time:%Y%m%d}", f"{cycle_time:%H}", "ioda_bufr", "det", MESONET_FILENAME)
+
+
+def _read_string_column(dataset):
+	"""A variable-length string dataset as an array of str (h5py returns bytes unless asstr is used)."""
+	return np.asarray(dataset.asstr()[:], dtype=object)
+
+
+def load_ok_mesonet_file(path, provider=OK_MESONET_PROVIDER, screen_qm=True, good_qm=MESONET_GOOD_QM):
+	"""Oklahoma Mesonet observations of one ioda_msonet.nc as a DataFrame, one row per station and report time.
+
+	Columns: station (ID), lat, lon (0-360), obs_time (UTC datetime64), elevation (m), t (K), q (kg/kg), u10, v10 (m/s),
+	t_qm, q_qm, u10_qm, v10_qm (Int32; <NA> where the variable was not reported) -- raw file units, NOT the dataset's
+	deg C. The two file rows of a station-time (T/q row and wind row) are merged with groupby first, as in the dataset
+	builder. With screen_qm (default) rows where any of the four variables lacks a quality marker in good_qm are dropped,
+	which is the dataset builder's rule; with screen_qm=False all merged rows are returned with their markers.
+	Only the provider rows are read beyond the (cheap) provider column, so this is fast even for the 500k-row files.
+	"""
+	import pandas as pd
+
+	with h5py.File(path, "r") as f:
+		rows = np.flatnonzero(_read_string_column(f["MetaData/dataProviderOrigin"]) == provider)
+		if rows.size == 0:
+			return pd.DataFrame(columns=["station", "lat", "lon", "obs_time", "elevation",
+										 *MESONET_CHANNELS.values(), *(f"{v}_qm" for v in MESONET_CHANNELS.values())])
+		d = {
+			"station": _read_string_column(f["MetaData/stationIdentification"])[rows],
+			"lat": f["MetaData/latitude"][...][rows].astype(np.float64),
+			"lon": f["MetaData/longitude"][...][rows].astype(np.float64),
+			"elevation": f["MetaData/stationElevation"][...][rows].astype(np.float64),
+		}
+		seconds = f["MetaData/dateTime"][...][rows]
+		d["obs_time"] = pd.to_datetime(np.where(seconds == MESONET_TIME_FILLVALUE, np.nan, seconds), unit="s", errors="coerce")
+		for long_name, short in MESONET_CHANNELS.items():
+			value = f[f"ObsValue/{long_name}"][...][rows].astype(np.float64)
+			d[short] = np.where(value > MESONET_FLOAT_FILLVALUE, np.nan, value)
+			qm_name = f"QualityMarker/{long_name}"
+			qm = f[qm_name][...][rows].astype(np.float64) if qm_name in f else np.full(rows.size, np.nan)
+			d[f"{short}_qm"] = np.where(qm == MESONET_QM_FILLVALUE, np.nan, qm)
+	df = pd.DataFrame(d).dropna(subset=["obs_time"])
+	merged = df.groupby(["station", "lat", "lon", "obs_time"], as_index=False, dropna=False).first()
+	qm_cols = [f"{short}_qm" for short in MESONET_CHANNELS.values()]
+	if screen_qm:
+		merged = merged[merged[qm_cols].isin(good_qm).all(axis=1)]
+	merged[qm_cols] = merged[qm_cols].astype("Int32")
+	return merged.sort_values(["obs_time", "station"]).reset_index(drop=True)
+
+
+def load_ok_mesonet_window(cycle_time, n_hours=3, ioda_root=MESONET_IODA_ROOT, **kwargs):
+	"""Oklahoma Mesonet reports of the files of hours cycle_time, cycle_time-1h, ... (n_hours files, like the dataset
+	builder's obs window), concatenated and de-duplicated. Missing files raise FileNotFoundError."""
+	import pandas as pd
+
+	frames = []
+	for hour_offset in range(n_hours):
+		path = mesonet_file_path(cycle_time - timedelta(hours=hour_offset), ioda_root)
+		if not os.path.exists(path):
+			raise FileNotFoundError(path)
+		frames.append(load_ok_mesonet_file(path, **kwargs))
+	df = pd.concat(frames, ignore_index=True)
+	return df.drop_duplicates(subset=["station", "obs_time"]).sort_values(["obs_time", "station"]).reset_index(drop=True)
+
+
+def summarize_ok_mesonet_file(path):
+	"""Counts for one file: (station table, summary dict). The station table has one row per station that reported, with
+	its coordinates/elevation and its number of report times before and after the quality-marker screen."""
+	import pandas as pd
+
+	raw = load_ok_mesonet_file(path, screen_qm=False)
+	good = load_ok_mesonet_file(path, screen_qm=True)
+	n_good = good.groupby("station").size()
+	stations = raw.groupby("station").agg(lat=("lat", "first"), lon=("lon", "first"), elevation=("elevation", "first"),
+										  n_reports=("obs_time", "size"))
+	stations["n_good"] = n_good.reindex(stations.index).fillna(0).astype(int)
+	summary = {
+		"n_stations": int(stations.shape[0]),
+		"n_reports": int(raw.shape[0]),
+		"n_reports_good_qm": int(good.shape[0]),
+		"n_report_times": int(raw["obs_time"].nunique()),
+		"first_obs_time": raw["obs_time"].min() if len(raw) else pd.NaT,
+		"last_obs_time": raw["obs_time"].max() if len(raw) else pd.NaT,
+	}
+	return stations.reset_index(), summary
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Mesonet obs vs RTMA ges / RTMA anl / model output, with no intermediate station dataset: the stations are snapped to
+# grid pixels once (same rule as the dataset builder), then for every hour only the Mesonet file(s) and a small window
+# of each inference file around Oklahoma are read, and the values at the station pixels are stored in one small
+# "pairs" file (obs, every source, input/held-out flags) from which the statistics and plots are made.
+# ------------------------------------------------------------------------------------------------------------------
+MESONET_MAX_DIST_KM = 10.0  # the dataset builder rejects stations further than this from the nearest pixel
+MESONET_MAX_AGE_MIN = 30  # ... and reports older than this before the hour (PAST_OBS_ONLY, THRESHOLD_MINS)
+MESONET_RTMA_SOURCES = ("RTMA ges", "RTMA anl")
+# Crude per-variable QC of the Mesonet reports: a report is dropped for a variable when it differs from the RTMA analysis at
+# the station pixel by more than this (t in deg C, q in kg/kg: 2 g/kg, winds in m/s). Only that variable's reading is
+# dropped; the same station-hour's other variables are kept.
+MESONET_QC_THRESHOLDS = {"t": 5.0, "q": 0.002, "u10": 5.0, "v10": 5.0}
+
+
+def select_report_for_hour(df, hour, max_age_min=MESONET_MAX_AGE_MIN):
+	"""One report per station for the analysis hour: the latest report within max_age_min BEFORE the hour (inclusive),
+	which is what the dataset builder keeps (ceil of the report time = hour, closest to it). Adds age_min."""
+	import pandas as pd
+
+	if df.empty:
+		return df.assign(age_min=pd.Series(dtype=float))
+	age = pd.Timestamp(hour) - df["obs_time"]
+	keep = (age >= pd.Timedelta(0)) & (age <= pd.Timedelta(minutes=max_age_min))
+	sel = df[keep].assign(age_min=age[keep].dt.total_seconds() / 60.0)
+	return sel.sort_values(["station", "age_min"]).drop_duplicates("station", keep="first").reset_index(drop=True)
+
+
+def mesonet_station_pixels(stations, lat2d, lon2d, max_dist_km=MESONET_MAX_DIST_KM):
+	"""Nearest grid pixel of every station (DataFrame with station, lat, lon). Like assign_closest_with_threshold of the
+	dataset builder: nearest in (lat, lon) degree space with longitudes mod 360, stations further than max_dist_km
+	(~111 km/deg) from the nearest pixel are dropped. Adds y, x, dist_km, pixel_lat, pixel_lon."""
+	from scipy.spatial import KDTree
+
+	lat2d, lon2d = np.asarray(lat2d, dtype=np.float64), np.asarray(lon2d, dtype=np.float64) % 360.0
+	tree = KDTree(np.column_stack([lat2d.ravel(), lon2d.ravel()]))
+	dist_deg, idx = tree.query(np.column_stack([stations["lat"].to_numpy(), stations["lon"].to_numpy() % 360.0]))
+	y, x = np.unravel_index(idx, lat2d.shape)
+	out = stations.assign(y=y, x=x, pixel_lat=lat2d[y, x], pixel_lon=lon2d[y, x])
+	out["dist_km"] = haversine_km(out["lat"], out["lon"] % 360.0, out["pixel_lat"], out["pixel_lon"])
+	return out[dist_deg <= max_dist_km / 111.0].reset_index(drop=True)
+
+
+def _mesonet_pairs_chunk(times, model_dirs, ioda_root, stations, variables):
+	"""(obs, age, values) for a chunk of hours; see compute_mesonet_pairs for the layout."""
+	import pandas as pd
+
+	n_t, n_m, n_s, n_v = len(times), len(model_dirs), len(stations), len(variables)
+	obs = np.full((n_t, n_s, n_v), np.nan)
+	age = np.full((n_t, n_s), np.nan)
+	values = np.full((n_t, n_m + len(MESONET_RTMA_SOURCES), n_s, n_v), np.nan)
+	y, x = stations["y"].to_numpy(), stations["x"].to_numpy()
+	y0, y1, x0, x1 = y.min(), y.max() + 1, x.min(), x.max() + 1  # only this window of each file is read
+	ly, lx = y - y0, x - x0
+	names = list(stations["station"])
+	for t_idx, hour in enumerate(times):
+		frames = [load_ok_mesonet_file(path) for path in
+				  (mesonet_file_path(hour - timedelta(hours=h), ioda_root) for h in (0, 1)) if os.path.exists(path)]
+		if frames:
+			report = select_report_for_hour(pd.concat(frames, ignore_index=True), hour).set_index("station").reindex(names)
+			for v_idx, var in enumerate(variables):
+				obs[t_idx, :, v_idx] = report[var].to_numpy(dtype=np.float64) - (273.15 if var == "t" else 0.0)  # K -> deg C
+			age[t_idx] = report["age_min"].to_numpy(dtype=np.float64)
+		for m_idx, model_dir in enumerate(model_dirs):
+			path = model_file_path(model_dir, hour)
+			with h5py.File(path, "r") as h5:
+				for v_idx, var in enumerate(variables):
+					out = h5[f"output_{var}"][y0:y1, x0:x1][ly, lx].astype(np.float64)
+					values[t_idx, m_idx, :, v_idx] = out
+					if m_idx == 0:
+						residual = h5[f"output_residual_{var}"][y0:y1, x0:x1][ly, lx].astype(np.float64)
+						values[t_idx, n_m, :, v_idx] = out - residual  # RTMA first guess
+						values[t_idx, n_m + 1, :, v_idx] = h5[f"rtma_anl_{var}"][y0:y1, x0:x1][ly, lx]
+	return obs, age, values
+
+
+def compute_mesonet_pairs(model_dirs, times, stations, variables=VARIABLES, ioda_root=MESONET_IODA_ROOT, num_workers=1):
+	"""Mesonet obs and every source's value at the station pixels, for every analysis hour.
+
+	stations = DataFrame from mesonet_station_pixels. Dataset dims: time, station, var, source (the models in the given
+	order, then RTMA ges and RTMA anl) and model. Variables: obs (deg C for t, kg/kg for q, m/s), obs_age_min,
+	value (the source's value at the station's pixel, same units). obs is NaN where a station
+	has no usable report within MESONET_MAX_AGE_MIN before the hour.
+	"""
+	variables = tuple(variables)
+	times_per_task = max(1, -(-len(times) // (4 * max(num_workers, 1))))
+	chunks = [times[i:i + times_per_task] for i in range(0, len(times), times_per_task)]
+	args = [(chunk, model_dirs, ioda_root, stations, variables) for chunk in chunks]
+	parts = []
+	if num_workers > 1:
+		with ProcessPoolExecutor(num_workers, mp_context=mp.get_context("spawn")) as pool:
+			for done, result in enumerate(pool.map(_mesonet_pairs_chunk, *zip(*args)), 1):
+				parts.append(result)
+				print(f"  Mesonet pairs: {min(done * times_per_task, len(times))}/{len(times)} times", flush=True)
+	else:
+		for done, arg in enumerate(args, 1):
+			parts.append(_mesonet_pairs_chunk(*arg))
+			print(f"  Mesonet pairs: {min(done * times_per_task, len(times))}/{len(times)} times", flush=True)
+	obs, age, values = (np.concatenate([p[i] for p in parts], axis=0) for i in range(3))
+	model_names = [os.path.basename(os.path.normpath(d)) for d in model_dirs]
+	return xr.Dataset(
+		{
+			"obs": xr.DataArray(obs.astype(np.float32), dims=("time", "station", "var"),
+								attrs={"long_name": "Oklahoma Mesonet report used for the hour (t in deg C, q in kg/kg, winds in m/s)"}),
+			"obs_age_min": xr.DataArray(age.astype(np.float32), dims=("time", "station"),
+										attrs={"long_name": "Minutes between the report and the analysis hour"}),
+			"value": xr.DataArray(values.astype(np.float32), dims=("time", "source", "station", "var"),
+								  attrs={"long_name": "Value of each source at the station's pixel"}),
+		},
+		coords={
+			"time": np.array(times, dtype="datetime64[ns]"), "station": list(stations["station"]), "var": list(variables),
+			"source": model_names + list(MESONET_RTMA_SOURCES), "model": model_names,
+			"lat": ("station", stations["lat"].to_numpy()), "lon": ("station", stations["lon"].to_numpy()),
+			"pixel_y": ("station", stations["y"].to_numpy()), "pixel_x": ("station", stations["x"].to_numpy()),
+			"pixel_dist_km": ("station", stations["dist_km"].to_numpy()),
+		},
+		attrs={
+			"start_time": times[0].strftime(TIME_FORMAT), "end_time": times[-1].strftime(TIME_FORMAT),
+			"definition": "RTMA ges = output - output_residual; RTMA anl = rtma_anl; report = latest within "
+						  f"{MESONET_MAX_AGE_MIN} min before the hour; stations snapped to the nearest pixel within "
+						  f"{MESONET_MAX_DIST_KM} km",
+		},
+	)
+
+
+def get_or_compute_mesonet_pairs(model_dirs, times, stations, output_dir, overwrite=False, **kwargs):
+	"""Load mesonet_pairs_[start]_[end].nc if it matches the requested models, times, stations and variables, else compute."""
+	out_path = os.path.join(output_dir, stats_filename("mesonet_pairs", times[0], times[-1]))
+	model_names = [os.path.basename(os.path.normpath(d)) for d in model_dirs]
+	variables = list(kwargs.get("variables", VARIABLES))
+	if os.path.exists(out_path) and not overwrite:
+		cached = xr.load_dataset(out_path)
+		if (np.array_equal(cached.time.values, np.array(times, dtype="datetime64[ns]"))
+				and list(cached.model.values) == model_names
+				and list(cached.station.values) == list(stations["station"])
+				and all(var in cached["var"].values for var in variables)):
+			print(f"Loading cached Mesonet pairs: {out_path}")
+			return cached.sel(var=variables)
+	print(f"Computing Mesonet pairs for {len(model_dirs)} models ({len(times)} times, {len(stations)} stations)")
+	ds = compute_mesonet_pairs(model_dirs, times, stations, **kwargs)
+	save_stats(ds, out_path)
+	print(f"Saved {out_path}")
+	return ds
+
+
+def mesonet_qc_rejections(ds, thresholds=MESONET_QC_THRESHOLDS):
+	"""Boolean (time, station, var) array: the report of that variable differs from the RTMA analysis at the station pixel
+	by more than thresholds[var] (False where there is no report)."""
+	obs = ds["obs"].values.astype(np.float64)
+	anl = ds["value"].sel(source="RTMA anl").values.astype(np.float64)  # (time, station, var)
+	limit = np.array([thresholds[str(v)] for v in ds["var"].values])
+	with np.errstate(invalid="ignore"):
+		return np.abs(obs - anl) > limit
+
+
+def mesonet_qc_summary(ds, thresholds=MESONET_QC_THRESHOLDS):
+	"""Per station: number of reports and of QC rejections for every variable, most rejections first."""
+	import pandas as pd
+
+	rejected = mesonet_qc_rejections(ds, thresholds)
+	has_report = np.isfinite(ds["obs"].values)
+	table = {"station": [str(s) for s in ds["station"].values]}
+	for v, var in enumerate(str(v) for v in ds["var"].values):
+		table[f"n_{var}"] = has_report[:, :, v].sum(axis=0)
+		table[f"rejected_{var}"] = rejected[:, :, v].sum(axis=0)
+	out = pd.DataFrame(table)
+	out["rejected_total"] = out[[c for c in out.columns if c.startswith("rejected_")]].sum(axis=1)
+	return out.sort_values("rejected_total", ascending=False).reset_index(drop=True)
+
+
+def _mesonet_scored_pairs(ds, qc_thresholds):
+	"""(obs, values, valid, n_candidates, n_rejected) shared by the Mesonet error statistics and plots.
+
+	obs (time, station, var) with the QC-rejected reports set to NaN, values (time, source, station, var), valid (time,
+	station, var): the obs and ALL sources are finite, so all sources are scored on the same samples."""
+	obs, values = ds["obs"].values.astype(np.float64), ds["value"].values.astype(np.float64)
+	n_candidates = np.isfinite(obs).sum(axis=(0, 1))
+	n_rejected = np.zeros(obs.shape[2], dtype=np.int64)
+	if qc_thresholds is not None:
+		rejected = mesonet_qc_rejections(ds, qc_thresholds)
+		n_rejected = rejected.sum(axis=(0, 1))
+		obs = np.where(rejected, np.nan, obs)
+	valid = np.isfinite(obs) & np.isfinite(values).all(axis=1)
+	return obs, values, valid, n_candidates, n_rejected
+
+
+def mesonet_error_stats(ds, qc_thresholds=MESONET_QC_THRESHOLDS):
+	"""Bias and RMSE of every source against the Mesonet obs, pooled over all station-hours with a report.
+
+	With qc_thresholds (default MESONET_QC_THRESHOLDS; None disables) each report is first dropped, per variable, if it
+	differs from the RTMA analysis by more than the threshold. Each variable uses the station-hours where the obs and ALL
+	sources are finite, so all sources are scored on the same samples. Returns {"bias": (source, var), "rmse": (source, var),
+	"n": (var,), "n_candidates": (var,) reports before QC, "n_rejected": (var,), "sources": [...], "vars": [...]}.
+	"""
+	obs, values, valid, n_candidates, n_rejected = _mesonet_scored_pairs(ds, qc_thresholds)
+	n_s, n_v = values.shape[1], obs.shape[2]
+	bias, rmse, count = np.full((n_s, n_v), np.nan), np.full((n_s, n_v), np.nan), np.zeros(n_v, dtype=np.int64)
+	for v in range(n_v):
+		count[v] = valid[:, :, v].sum()
+		if count[v]:
+			err = (values[:, :, :, v] - obs[:, None, :, v]).transpose(1, 0, 2)[:, valid[:, :, v]]  # (source, n)
+			bias[:, v] = err.mean(axis=1)
+			rmse[:, v] = np.sqrt(np.mean(err ** 2, axis=1))
+	return {"bias": bias, "rmse": rmse, "n": count, "n_candidates": n_candidates, "n_rejected": n_rejected,
+			"sources": [str(s) for s in ds["source"].values], "vars": [str(v) for v in ds["var"].values]}
+
+
+def mesonet_hourly_rmse(ds, qc_thresholds=MESONET_QC_THRESHOLDS):
+	"""Per-hour RMSE of every source against the Mesonet obs, over the stations scored at that hour (same QC and samples as
+	mesonet_error_stats). Returns {"rmse": (time, source, var) with NaN for hours without a scored station, "n": (time, var)
+	stations scored, "n_candidates": (var,), "n_rejected": (var,), "times", "sources", "vars"}."""
+	obs, values, valid, n_candidates, n_rejected = _mesonet_scored_pairs(ds, qc_thresholds)
+	n_t, n_s, n_v = obs.shape[0], values.shape[1], obs.shape[2]
+	count = valid.sum(axis=1)  # (time, var)
+	rmse = np.full((n_t, n_s, n_v), np.nan)
+	for v in range(n_v):
+		sq = np.where(valid[:, None, :, v], np.square(values[:, :, :, v] - obs[:, None, :, v]), 0.0)  # (time, source, station)
+		has = count[:, v] > 0
+		rmse[has, :, v] = np.sqrt(sq[has].sum(axis=2) / count[has, v][:, None])
+	return {"rmse": rmse, "n": count, "n_candidates": n_candidates, "n_rejected": n_rejected, "times": ds["time"].values,
+			"sources": [str(s) for s in ds["source"].values], "vars": [str(v) for v in ds["var"].values]}
+
+
+def plot_mesonet_rmse_boxplots(ds, variables, output_dir, qc_thresholds=MESONET_QC_THRESHOLDS):
+	"""bar_chart_rmse_boxplot_[start]_[end]_<var>.png in output_dir/bar_charts, one per variable: box-and-whisker plots of the
+	RMSE vs the Oklahoma Mesonet obs with a box per source (each requested model, RTMA ges, RTMA anl), same QC and samples as
+	plot_mesonet_bar_charts. A box is the distribution of the hourly RMSE (one value per hour, over that hour's scored
+	stations; hours without any are left out), so no bootstrap: box 25-75 %, whiskers 2.5-97.5 % of the hourly values,
+	diamond = their mean. Colours as in plot_mesonet_bar_charts."""
+	stats = mesonet_hourly_rmse(ds, qc_thresholds)
+	sources = stats["sources"]
+	n_models = len(sources) - len(MESONET_RTMA_SOURCES)
+	colors = [CORR_PALETTE[i % len(CORR_PALETTE)] for i in range(n_models)] + [CORR_REF_COLORS["ges"], CORR_REF_COLORS["anl"]]
+	tag = f"{ds.attrs['start_time']}_{ds.attrs['end_time']}"
+	out_dir = plot_subdir(output_dir, BAR_CHART_DIR)
+	saved = []
+	for var in variables:
+		v = stats["vars"].index(var)
+		scale, units = _plot_scale(var)
+		has = stats["n"][:, v] > 0
+		qc_note = (f" QC: {stats['n_rejected'][v]:,} of {stats['n_candidates'][v]:,} reports rejected (|obs - RTMA anl| > "
+				   f"{qc_thresholds[var] * scale:g} {units})." if qc_thresholds is not None else "")
+		footnote = (f"RMSE vs the Oklahoma Mesonet obs at the station pixels, one value per hour ({int(has.sum()):,} hours, "
+					f"mean {stats['n'][has, v].mean():.0f} stations/hour, min {int(stats['n'][has, v].min())}). "
+					f"Box: 25-75 %, whiskers: 2.5-97.5 % of the hourly values; diamond: their mean. No bootstrap.{qc_note}")
+		series = []
+		for s, name in enumerate(sources):
+			values = stats["rmse"][has, s, v] * scale
+			series.append((model_label(sources[s]), values, float(values.mean()), colors[s]))
+		path = os.path.join(out_dir, f"bar_chart_rmse_boxplot_{tag}_{var}.png")
+		_plot_corr_boxes(series, f"$\\mathbf{{{var}}}$ (RMSE vs Oklahoma Mesonet obs)", path, footnote,
+						 ylabel=f"RMSE [{units}]", value_label="mean RMSE")
+		saved.append(path)
+	return saved
+
+
+def plot_mesonet_bar_charts(ds, variables, output_dir, qc_thresholds=MESONET_QC_THRESHOLDS):
+	"""bar_chart_bias_rmse_[start]_[end]_<var>.png in output_dir/bar_charts, one per variable: a bias panel and an RMSE
+	panel with one bar per source (each requested model, RTMA ges, RTMA anl), scored against the Oklahoma Mesonet obs
+	(see mesonet_error_stats, including the |obs - RTMA anl| QC). The legend lists every source with its bias and RMSE."""
+	import matplotlib
+	matplotlib.use("Agg")
+	import matplotlib.pyplot as plt
+	from matplotlib.patches import Patch
+
+	stats = mesonet_error_stats(ds, qc_thresholds)
+	sources = stats["sources"]
+	n_models = len(sources) - len(MESONET_RTMA_SOURCES)
+	colors = [CORR_PALETTE[i % len(CORR_PALETTE)] for i in range(n_models)] + [CORR_REF_COLORS["ges"], CORR_REF_COLORS["anl"]]
+	tag = f"{ds.attrs['start_time']}_{ds.attrs['end_time']}"
+	print("\nMesonet comparison:")
+	saved = []
+	for var in variables:
+		v = stats["vars"].index(var)
+		scale, units = _plot_scale(var)
+		bias, rmse = stats["bias"][:, v] * scale, stats["rmse"][:, v] * scale
+		entries = [f"{model_label(name)} (bias {b:.3g}, RMSE {r:.3g})" for name, b, r in zip(sources, bias, rmse)]
+		# two legend columns at 8 pt: ~0.07 in per character plus ~0.5 in per column for the handle and spacing
+		fig_w = min(20.0, max(8.0, 2 * (0.07 * max(len(e) for e in entries) + 0.5) + 1.0))
+		fig, axes = plt.subplots(1, 2, figsize=(fig_w, 4.8))
+		for ax, (label, values) in zip(axes, (("Bias", bias), ("RMSE", rmse))):
+			bars = ax.bar(range(len(sources)), values, color=colors, edgecolor="k", linewidth=0.5)
+			ax.bar_label(bars, fmt="%.3g", fontsize=7, padding=2)
+			if label == "Bias":
+				ax.axhline(0, color="k", lw=0.8)
+			ax.margins(y=0.15)
+			ax.set_xticks([])
+			ax.set_title(label, fontsize=10)
+			ax.set_ylabel(f"{label} [{units}]")
+			ax.grid(axis="y", alpha=0.3)
+		qc_note = (f"\nQC: {stats['n_rejected'][v]:,} of {stats['n_candidates'][v]:,} reports rejected (|obs - RTMA anl| > "
+				   f"{qc_thresholds[var] * scale:g} {units})" if qc_thresholds is not None else "")
+		fig.suptitle(f"{var}: bias and RMSE vs Oklahoma Mesonet obs at the station pixels\n"
+					 f"{ds.attrs['start_time']} to {ds.attrs['end_time']} (n={stats['n'][v]:,} station-hours){qc_note}", fontsize=11)
+		fig.legend(handles=[Patch(facecolor=c, edgecolor="k", label=e) for c, e in zip(colors, entries)], loc="lower center",
+				   ncol=min(len(sources), 2), fontsize=8, frameon=False)
+		fig.tight_layout(rect=(0, 0.06 * -(-len(sources) // 2), 1, 1))
+		path = os.path.join(plot_subdir(output_dir, BAR_CHART_DIR), f"bar_chart_bias_rmse_{tag}_{var}.png")
+		fig.savefig(path, dpi=150)
+		plt.close(fig)
+		saved.append(path)
+		print(f"  {var} (n={stats['n'][v]:,}, QC-rejected {stats['n_rejected'][v]:,} of {stats['n_candidates'][v]:,}): " + "; ".join(entries))
+	return saved
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# Oklahoma Mesonet reports as MODEL INPUT (inference with the Mesonet stations added; no new dataset files). A small table of
+# the Mesonet reports of every hour, with the RTMA analysis of that hour at the station pixels (for the QC) and whether the
+# dataset already has a station there, is built once (compute_mesonet_inputs); utils/inference_functions.MesonetInputs turns
+# it into the stations of an analysis hour (QC, all three window hours present) and inserts them into the model input.
+# ------------------------------------------------------------------------------------------------------------------
+# the dataset builder's reject_out_of_bounds_obs ranges (t degC, q kg/kg, winds m/s); a report outside them is dropped
+MESONET_INPUT_RANGES = {"t": (-40.0, 50.0), "q": (0.0, 0.025), "u10": (-25.0, 25.0), "v10": (-25.0, 25.0)}
+
+
+def _mesonet_hour_reports(hour, ioda_root, names, variables):
+	"""(obs (n_stations, n_variables) in degC / kg/kg / m/s, age_min (n_stations)) of the report each station has for the analysis
+	hour (the same selection as the Mesonet-vs-model comparison: latest within MESONET_MAX_AGE_MIN before the hour, all four
+	quality markers good); NaN where there is none."""
+	import pandas as pd
+
+	obs = np.full((len(names), len(variables)), np.nan)
+	age = np.full(len(names), np.nan)
+	paths = (mesonet_file_path(hour - timedelta(hours=h), ioda_root) for h in (0, 1))
+	frames = [load_ok_mesonet_file(path) for path in paths if os.path.exists(path)]
+	if frames:
+		report = select_report_for_hour(pd.concat(frames, ignore_index=True), hour).set_index("station").reindex(names)
+		for v, var in enumerate(variables):
+			obs[:, v] = report[var].to_numpy(dtype=np.float64) - (273.15 if var == "t" else 0.0)  # K -> deg C
+		age[:] = report["age_min"].to_numpy(dtype=np.float64)
+	return obs, age
+
+
+def _mesonet_inputs_chunk(hours, ioda_root, stations, dataset_dir, stats_path, variables):
+	"""(obs, age, anl, real_station, dataset_file) of a chunk of hours; see compute_mesonet_inputs."""
+	import pandas as pd
+
+	stats = pd.read_csv(stats_path).set_index("variable")
+	n_t, n_s, n_v = len(hours), len(stations), len(variables)
+	obs = np.full((n_t, n_s, n_v), np.nan)
+	age = np.full((n_t, n_s), np.nan)
+	anl = np.full((n_t, n_s, n_v), np.nan)
+	real = np.zeros((n_t, n_s), dtype=np.int8)
+	has_file = np.zeros(n_t, dtype=np.int8)
+	y, x = stations["y"].to_numpy(), stations["x"].to_numpy()
+	y0, y1, x0, x1 = y.min(), y.max() + 1, x.min(), x.max() + 1  # only this window of each dataset file is read
+	ly, lx = y - y0, x - x0
+	names = list(stations["station"])
+	for t_idx, hour in enumerate(hours):
+		obs[t_idx], age[t_idx] = _mesonet_hour_reports(hour, ioda_root, names, variables)
+		path = os.path.join(dataset_dir, f"{hour:%Y-%m-%d_%H}.nc")
+		if not os.path.exists(path):
+			continue  # no analysis for this hour: the report cannot be quality controlled
+		has_file[t_idx] = 1
+		with h5py.File(path, "r") as h5:
+			real[t_idx] = h5["obs_mask"][y0:y1, x0:x1][ly, lx] != 0
+			for v, var in enumerate(variables):
+				norm = h5[f"rtma_anl_{var}"][y0:y1, x0:x1][ly, lx].astype(np.float64)
+				lo, hi = float(stats.loc[f"rtma_anl_{var}", "min"]), float(stats.loc[f"rtma_anl_{var}", "max"])
+				anl[t_idx, :, v] = (norm + 1.0) * (hi - lo) / 2.0 + lo
+	return obs, age, anl, real, has_file
+
+
+def compute_mesonet_inputs(hours, stations, dataset_dir, stats_path, variables=VARIABLES, ioda_root=MESONET_IODA_ROOT, num_workers=1):
+	"""Table of the Mesonet reports of every hour in hours (consecutive hours, oldest first) at the station pixels.
+
+	stations = DataFrame from mesonet_station_pixels. Variables: obs (the report of that hour; degC / kg/kg / m/s; NaN = none),
+	obs_age_min, anl (RTMA analysis of that hour at the station pixel, from the dataset file of that hour; NaN if the hour has no
+	dataset file), real_station (the dataset has a station at that pixel at that hour: obs_mask) and dataset_file (per hour).
+	"""
+	variables = tuple(variables)
+	times_per_task = max(1, -(-len(hours) // (4 * max(num_workers, 1))))
+	chunks = [hours[i:i + times_per_task] for i in range(0, len(hours), times_per_task)]
+	args = [(chunk, ioda_root, stations, dataset_dir, stats_path, variables) for chunk in chunks]
+	parts = []
+	if num_workers > 1:
+		with ProcessPoolExecutor(num_workers, mp_context=mp.get_context("spawn")) as pool:
+			for done, result in enumerate(pool.map(_mesonet_inputs_chunk, *zip(*args)), 1):
+				parts.append(result)
+				print(f"  Mesonet inputs: {min(done * times_per_task, len(hours))}/{len(hours)} hours", flush=True)
+	else:
+		for done, arg in enumerate(args, 1):
+			parts.append(_mesonet_inputs_chunk(*arg))
+			print(f"  Mesonet inputs: {min(done * times_per_task, len(hours))}/{len(hours)} hours", flush=True)
+	obs, age, anl, real, has_file = (np.concatenate([p[i] for p in parts], axis=0) for i in range(5))
+	return xr.Dataset(
+		{
+			"obs": xr.DataArray(obs.astype(np.float32), dims=("time", "station", "var"),
+								attrs={"long_name": "Oklahoma Mesonet report of the hour (t in degC, q in kg/kg, winds in m/s)"}),
+			"obs_age_min": xr.DataArray(age.astype(np.float32), dims=("time", "station")),
+			"anl": xr.DataArray(anl.astype(np.float32), dims=("time", "station", "var"),
+								attrs={"long_name": "RTMA analysis of the hour at the station pixel (dataset file of that hour)"}),
+			"real_station": xr.DataArray(real, dims=("time", "station"),
+										 attrs={"long_name": "The dataset has a station at the pixel at that hour (obs_mask)"}),
+			"dataset_file": xr.DataArray(has_file, dims=("time",), attrs={"long_name": "A dataset file exists for the hour"}),
+		},
+		coords={
+			"time": np.array(hours, dtype="datetime64[ns]"), "station": list(stations["station"]), "var": list(variables),
+			"lat": ("station", stations["lat"].to_numpy()), "lon": ("station", stations["lon"].to_numpy()),
+			"pixel_y": ("station", stations["y"].to_numpy()), "pixel_x": ("station", stations["x"].to_numpy()),
+		},
+		attrs={
+			"start_time": hours[0].strftime(TIME_FORMAT), "end_time": hours[-1].strftime(TIME_FORMAT),
+			"dataset_dir": os.path.abspath(dataset_dir),
+			"definition": f"report = latest within {MESONET_MAX_AGE_MIN} min before the hour, all four quality markers in "
+						  f"{MESONET_GOOD_QM}; stations snapped to the nearest pixel within {MESONET_MAX_DIST_KM} km",
+		},
+	)
+
+
+def mesonet_input_usable(ds, thresholds=MESONET_QC_THRESHOLDS, ranges=MESONET_INPUT_RANGES):
+	"""(time, station) bool of the reports that may be used as model input, and the counts by reason.
+
+	A report is usable if it has all four variables, the RTMA analysis of its hour is known, EVERY variable is within thresholds[var]
+	of that analysis (a station is present in all variables or not at all, so one bad variable rejects the report) and within
+	the dataset builder's physical ranges.
+	"""
+	obs, anl = ds["obs"].values.astype(np.float64), ds["anl"].values.astype(np.float64)
+	variables = [str(v) for v in ds["var"].values]
+	limit = np.array([thresholds[v] for v in variables])
+	low, high = (np.array([ranges[v][i] for v in variables]) for i in (0, 1))
+	has_report, has_anl = np.isfinite(obs).all(-1), np.isfinite(anl).all(-1)
+	with np.errstate(invalid="ignore"):
+		qc_ok = (np.abs(obs - anl) <= limit).all(-1)
+		range_ok = ((obs >= low) & (obs <= high)).all(-1)
+	usable = has_report & has_anl & qc_ok & range_ok
+	counts = {"reports": int(has_report.sum()), "no analysis (no dataset file that hour)": int((has_report & ~has_anl).sum()),
+			  "failed |obs - RTMA anl| QC": int((has_report & has_anl & ~qc_ok).sum()),
+			  "failed physical range": int((has_report & has_anl & qc_ok & ~range_ok).sum()), "usable": int(usable.sum())}
+	return usable, counts
+
+
+def mesonet_input_complete(usable, window=3):
+	"""(time, station) bool: usable at the hour and at the window-1 hours before it (consecutive hours); False for the first
+	window-1 hours of the table."""
+	complete = usable.copy()
+	for lag in range(1, window):
+		shifted = np.zeros_like(usable)
+		shifted[lag:] = usable[:-lag]
+		complete &= shifted
+	complete[:window - 1] = False
+	return complete
+
+
+def summarize_mesonet_inputs(ds, out_csv, window=3):
+	"""Print and save (per-station csv) what the Mesonet inputs would add over the hours that have a dataset file."""
+	import pandas as pd
+
+	usable, counts = mesonet_input_usable(ds)
+	complete = mesonet_input_complete(usable, window)
+	analysis = ds["dataset_file"].values.astype(bool) & (np.arange(ds.sizes["time"]) >= window - 1)
+	real = ds["real_station"].values.astype(bool)
+	n_hours = int(analysis.sum())
+	per_hour = complete[analysis].sum(axis=1)
+	print(f"\nMesonet reports over {ds.sizes['time']} hours ({n_hours} analysis hours with a dataset file), {ds.sizes['station']} stations:")
+	for name, n in counts.items():
+		print(f"  {name:<42} {n:>9,}")
+	print(f"Stations added per analysis hour (usable at all {window} window hours): min {per_hour.min()}, median "
+		  f"{int(np.median(per_hour))}, max {per_hour.max()}; hours with none: {int((per_hour == 0).sum())}")
+	overlap = complete & real
+	print(f"Station-hours added: {int(complete[analysis].sum()):,}; of them {int(overlap[analysis].sum()):,} "
+		  f"({100 * overlap[analysis].sum() / max(complete[analysis].sum(), 1):.2f} %) sit on a pixel that already has a station "
+		  "at the analysis hour (the Mesonet station replaces it).")
+	obs_ok = np.isfinite(ds["obs"].values).all(-1)
+	table = pd.DataFrame({
+		"station": ds["station"].values, "pixel_y": ds["pixel_y"].values, "pixel_x": ds["pixel_x"].values,
+		"hours_with_report": (obs_ok & analysis[:, None]).sum(axis=0), "hours_usable": (usable & analysis[:, None]).sum(axis=0),
+		"hours_complete": complete[analysis].sum(axis=0), "hours_on_existing_station": overlap[analysis].sum(axis=0),
+	})
+	table.to_csv(out_csv, index=False)
+	worst = table.sort_values("hours_complete").head(5)
+	print("Stations added least often: " + ", ".join(f"{r.station} ({r.hours_complete} h)" for r in worst.itertuples()))
+	print(f"Saved {out_csv}")
+
+
+def get_or_compute_mesonet_inputs(hours, stations, dataset_dir, stats_path, output_dir, overwrite=False, **kwargs):
+	"""Load mesonet_inputs_[start]_[end].nc if it matches the requested hours and stations, else compute it."""
+	out_path = os.path.join(output_dir, stats_filename("mesonet_inputs", hours[0], hours[-1]))
+	if os.path.exists(out_path) and not overwrite:
+		cached = xr.load_dataset(out_path)
+		if (np.array_equal(cached.time.values, np.array(hours, dtype="datetime64[ns]"))
+				and list(cached.station.values) == list(stations["station"])):
+			print(f"Loading cached Mesonet inputs: {out_path}")
+			return out_path, cached
+	print(f"Computing Mesonet inputs for {len(hours)} hours, {len(stations)} stations")
+	ds = compute_mesonet_inputs(hours, stations, dataset_dir, stats_path, **kwargs)
+	save_stats(ds, out_path)
+	print(f"Saved {out_path}")
+	return out_path, ds
 
 
 # ==================================================================================================================
